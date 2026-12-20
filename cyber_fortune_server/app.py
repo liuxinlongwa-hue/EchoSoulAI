@@ -4356,15 +4356,26 @@ async def xiaozhi_ws(ws: WebSocket):
                 _asr_eng = (db.get_setting("asr_engine", "sensevoice") or "sensevoice").strip().lower()
                 _volc_key = (db.get_setting("tts_api_key", "") or "").strip() if _asr_eng == "volcengine" else ""
                 if _asr_eng == "volcengine" and _volc_key and results:
+                    _city = (db.get_setting("amap_default_city", "") or "").strip()
+                    _hws = []
+                    try:
+                        _ww = (db.get_setting("wake_words_zh", "") or "").strip()
+                        if _ww:
+                            _hws.extend([x.strip() for x in re.split(r"[,，、\s]+", _ww) if x.strip()])
+                        _hws.extend([n for n in speaker_id.list_speakers() if n and not n.startswith("temp_")])
+                    except Exception:
+                        pass
                     for _it in results:
                         _ss = _it.get("samples")
                         if _ss is not None and _ss.size >= 3200:
                             try:
                                 _pcm16 = _np.clip(_ss * 32767.0, -32768.0, 32767.0).astype(_np.int16).tobytes()
-                                _vtxt, _vms = await asr_ws.recognize_pcm16k(_volc_key, _pcm16)
+                                _vtxt, _vemo, _vms = await asr_ws.recognize_pcm16k(_volc_key, _pcm16, city_name=_city, hotwords=_hws)
                                 if _vtxt:
                                     _it["text"] = _vtxt
                                     _it["ms"] = _vms
+                                    if _vemo:
+                                        _it["emotion"] = _vemo
                             except Exception as _ve:
                                 print(f"[ASR-WS FALLBACK] {_ve}")
                 # 实时语音状态反馈：刚检测到你开口说话时，立刻把屏幕切到「正在听...」
