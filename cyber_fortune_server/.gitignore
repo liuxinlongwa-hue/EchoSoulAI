@@ -1,0 +1,15 @@
+# Secrets & local runtime data
+config.json
+chat_history.json
+memory.json
+reminders.json
+*.db
+*.tmp
+.env
+
+# Dependencies & logs
+node_modules/
+__pycache__/
+*.pyc
+*.log
+*.mp3

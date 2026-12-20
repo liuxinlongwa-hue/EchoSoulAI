@@ -1,0 +1,1466 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EchoSoul AI · 智能语音终端控制台</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --sidebar: #ffffff;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --border: #e5e9f2;
+      --border-soft: #eef1f6;
+      --accent: #4f46e5;
+      --accent-2: #4338ca;
+      --accent-soft: #eef2ff;
+      --cyan: #0891b2;
+      --text: #1e293b;
+      --muted: #64748b;
+      --ok: #16a34a;
+      --ok-soft: #dcfce7;
+      --off: #94a3b8;
+      --err: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      font-size: 14px;
+    }
+
+    /* 登录页 */
+    #login-screen {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: radial-gradient(circle at 20% 20%, rgba(99,102,241,0.16), transparent 40%),
+                  radial-gradient(circle at 80% 80%, rgba(34,211,238,0.10), transparent 42%), var(--bg);
+    }
+    .login-box {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 32px 28px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    }
+    .logo-row { display: flex; align-items: center; gap: 10px; }
+    .logo-mark {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent), var(--cyan));
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; color: #fff; font-size: 16px;
+    }
+    .brand { font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
+    .brand-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    /* 主框架 */
+    #app-shell { display: none; min-height: 100vh; }
+    .layout { display: grid; grid-template-columns: 236px 1fr; min-height: 100vh; }
+    @media (max-width: 880px) {
+      .layout { grid-template-columns: 1fr; }
+      aside { flex-direction: row !important; overflow-x: auto; padding: 10px 12px !important; border-right: none !important; border-bottom: 1px solid var(--border); }
+      .nav-brand, .nav-group-title { display: none !important; }
+    }
+    aside {
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      padding: 18px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .nav-brand { padding: 4px 10px 18px; border-bottom: 1px solid var(--border-soft); margin-bottom: 10px; }
+    .nav-group-title { font-size: 11px; color: #5b6a88; padding: 10px 12px 4px; text-transform: uppercase; letter-spacing: 0.6px; }
+    .nav-item {
+      padding: 9px 12px;
+      border-radius: 8px;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      white-space: nowrap;
+      transition: background .15s, color .15s;
+    }
+    .nav-item:hover { background: #f1f5f9; color: var(--text); }
+    .nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+    .content-wrap { display: flex; flex-direction: column; min-width: 0; }
+    .topbar {
+      height: 58px;
+      padding: 0 24px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(255,255,255,0.92);
+      backdrop-filter: blur(8px);
+      position: sticky; top: 0; z-index: 10;
+    }
+    main { padding: 22px 24px 60px; max-width: 1240px; width: 100%; }
+    .tab-page { display: none; }
+    .tab-page.active { display: block; }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+    @media (max-width: 960px) { .grid-4, .grid-3 { grid-template-columns: 1fr 1fr; } .grid-2 { grid-template-columns: 1fr; } }
+    @media (max-width: 560px) { .grid-4, .grid-3 { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 3px rgba(15,23,42,0.04);
+    }
+    .card-header {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 14px; gap: 10px; flex-wrap: wrap;
+    }
+    .card-title { font-size: 14px; font-weight: 600; color: var(--text); margin: 0; }
+    .card-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    .stat-card { padding: 16px 18px; }
+    .stat-card .lbl { font-size: 12px; color: var(--muted); }
+    .stat-card .num { font-size: 26px; font-weight: 700; margin-top: 6px; letter-spacing: -0.5px; }
+
+    /* 多设备数据表 */
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th {
+      text-align: left; color: var(--muted); font-weight: 500; font-size: 12px;
+      padding: 10px 12px; border-bottom: 1px solid var(--border);
+    }
+    td { padding: 12px; border-bottom: 1px solid var(--border-soft); vertical-align: middle; }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+    .table-wrap { overflow-x: auto; }
+
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 500;
+      background: #f1f5f9; color: #64748b;
+    }
+    .status-pill.on { background: var(--ok-soft); color: #15803d; }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--off); }
+    .status-pill.on .status-dot { background: var(--ok); }
+
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px;
+      border: 1px solid var(--border); color: var(--muted); background: var(--surface-2);
+    }
+    .badge.accent { border-color: #c7d2fe; color: var(--accent); background: var(--accent-soft); }
+
+    label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+    input, select, textarea {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+      color: var(--text); padding: 8px 11px; font-size: 13px; outline: none; width: 100%;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(99,102,241,0.15); }
+    textarea { resize: vertical; min-height: 76px; }
+
+    .btn {
+      background: var(--accent); color: #fff; border: none; border-radius: 8px;
+      padding: 8px 14px; font-size: 13px; font-weight: 500; cursor: pointer;
+      white-space: nowrap; transition: background .15s;
+    }
+    .btn:hover { background: var(--accent-2); }
+    .btn.secondary { background: transparent; color: var(--text); border: 1px solid var(--border); }
+    .btn.secondary:hover { border-color: var(--accent); color: #c7d2fe; }
+    .btn.danger { background: transparent; color: var(--err); border: 1px solid rgba(239,68,68,0.35); padding: 5px 10px; font-size: 12px; }
+    .btn.sm { padding: 5px 11px; font-size: 12px; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    /* 弹窗 */
+    .modal-mask {
+      display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.62);
+      z-index: 100; align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal-mask.show { display: flex; }
+    .modal {
+      width: 100%; max-width: 520px; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px;
+      box-shadow: 0 24px 64px rgba(0,0,0,0.55);
+    }
+
+    .list-row {
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--border-soft); font-size: 13px;
+    }
+    .list-row:last-child { border-bottom: none; }
+    .pill-group { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill {
+      padding: 6px 13px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--muted); font-size: 12px; cursor: pointer;
+    }
+    .pill.active { border-color: var(--accent); color: #c7d2fe; background: var(--accent-soft); font-weight: 600; }
+    .toast { font-size: 12px; color: #4ade80; }
+    .toast.err { color: var(--err); }
+  </style>
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="login-screen">
+    <div class="login-box">
+      <div class="logo-row">
+        <div class="logo-mark">E</div>
+        <div>
+          <div class="brand">EchoSoul AI</div>
+          <div class="brand-sub">开源 ESP32 语音终端管理平台</div>
+        </div>
+      </div>
+      <div style="margin-top:24px;display:flex;flex-direction:column;gap:14px;">
+        <label>用户名 <input id="login-user" value="admin" placeholder="请输入用户名" /></label>
+        <label>密码 <input id="login-pass" type="password" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()" /></label>
+        <div id="login-msg" class="toast err"></div>
+        <button class="btn" style="width:100%;padding:10px;" onclick="doLogin()">登录控制台</button>
+        <button class="btn secondary" style="width:100%;" onclick="doRegister()">注册新账号</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主控制台 -->
+  <div id="app-shell">
+    <div class="layout">
+      <aside>
+        <div class="nav-brand">
+          <div class="logo-row">
+            <div class="logo-mark" style="width:28px;height:28px;font-size:13px;">E</div>
+            <div>
+              <div class="brand" style="font-size:15px;">EchoSoul AI</div>
+              <div class="brand-sub">Voice Agent Console</div>
+            </div>
+          </div>
+        </div>
+        <div class="nav-group-title">控制台</div>
+        <div class="nav-item active" data-tab="overview" onclick="switchTab('overview', this)">◉ 工作台</div>
+        <div class="nav-item" data-tab="devices" onclick="switchTab('devices', this)">▣ 设备管理</div>
+        <div class="nav-group-title">智能配置</div>
+        <div class="nav-item" data-tab="persona" onclick="switchTab('persona', this)">✦ 角色与语音</div>
+        <div class="nav-item" data-tab="models" onclick="switchTab('models', this)">◈ 模型中心</div>
+        <div class="nav-group-title">数据与运维</div>
+        <div class="nav-item" data-tab="data" onclick="switchTab('data', this)">☰ 对话与记忆</div>
+        <div class="nav-item" data-tab="reminders" onclick="switchTab('reminders', this)">◷ 定时提醒</div>
+        <div class="nav-item" data-tab="security" onclick="switchTab('security', this)">⛨ 系统与安全</div>
+      </aside>
+
+      <div class="content-wrap">
+        <div class="topbar">
+          <div style="display:flex;align-items:center;gap:12px;">
+            <span id="top-title" style="font-weight:600;font-size:15px;">工作台</span>
+            <span id="toast" class="toast"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span id="cur-user" class="badge accent"></span>
+            <button class="btn secondary sm" onclick="doLogout()">退出</button>
+          </div>
+        </div>
+
+        <main>
+          <!-- Tab 1: 工作台 -->
+          <div id="tab-overview" class="tab-page active">
+            <div class="grid-4" style="margin-bottom:16px;">
+              <div class="card stat-card"><div class="lbl">在线设备</div><div class="num" id="st-online">0 / 0</div></div>
+              <div class="card stat-card"><div class="lbl">当前主模型</div><div class="num" id="st-llm" style="font-size:16px;margin-top:10px;">-</div></div>
+              <div class="card stat-card"><div class="lbl">对话记录</div><div class="num" id="st-msg">0</div></div>
+              <div class="card stat-card"><div class="lbl">长期记忆</div><div class="num" id="st-mem">0</div></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">设备概览</h3>
+                  <div class="card-desc">支持多台 ESP32 终端集中管理，点击「配置」弹窗修改参数</div>
+                </div>
+                <button class="btn secondary sm" onclick="loadDashboard()">刷新状态</button>
+              </div>
+              <div class="table-wrap" id="overview-devices-table"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">快速对话测试</h3>
+                  <div class="card-desc">使用当前激活的角色、模型与语音配置进行测试</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+                <select id="chat-device-select" style="width:210px;"></select>
+                <input id="chat-input" style="flex:1;min-width:220px;" placeholder="输入任意问题，或说「明天下午三点提醒我开会」…" onkeydown="if(event.key==='Enter')sendQuickChat()" />
+                <button class="btn" id="chat-btn" onclick="sendQuickChat()">发送测试</button>
+              </div>
+              <div id="chat-meta" style="margin-top:8px;font-size:12px;color:var(--muted);"></div>
+              <div id="chat-output" style="margin-top:8px;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:12px;min-height:66px;white-space:pre-wrap;font-size:13px;">等待提问…</div>
+              <audio id="global-audio" controls style="margin-top:10px;height:32px;display:none;"></audio>
+            </div>
+          </div>
+
+          <!-- Tab 2: 设备管理（支持多设备表格） -->
+          <div id="tab-devices" class="tab-page">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">全部终端设备</h3>
+                  <div class="card-desc">修改屏幕样式、状态灯效与音量后，设备会在约 10 秒内自动同步并写入 Flash，Reset 重启仍保持生效</div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn sm" onclick="bindNewDevice()">+ 绑定新设备</button>
+                  <button class="btn secondary sm" onclick="loadDevicesPage()">刷新</button>
+                </div>
+              </div>
+              <div class="table-wrap" id="devices-table"></div>
+            </div>
+          </div>
+
+          <!-- Tab 3: 角色与语音 -->
+          <div id="tab-persona" class="tab-page">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">角色库</h3>
+                  <div class="card-desc">内置通用聊天、虚拟伴侣、小朋友、参谋军师、情感树洞、心理陪伴与可选紫微玄枢模板</div>
+                </div>
+                <button class="btn sm" onclick="newPersona()">+ 新建角色</button>
+              </div>
+              <div id="persona-pills" class="pill-group"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">编辑角色与语音</h3>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn secondary sm" onclick="activateCurrentPersona()">设为当前启用</button>
+                  <button class="btn danger" onclick="deleteCurrentPersona()">删除</button>
+                  <button class="btn sm" onclick="saveCurrentPersona()">保存角色</button>
+                </div>
+              </div>
+              <div class="grid-3">
+                <label>角色名称（随唤醒词自动同步） <input id="pf-name" /></label>
+                <label>角色模板 <select id="pf-template" onchange="onTemplateChange()"></select></label>
+                <label>说话方式 <select id="pf-style"></select></label>
+              </div>
+              <div class="grid-2" style="margin-top:12px;">
+                <label>语气预设 <select id="pf-tone"></select></label>
+                <label>默认语气指令（逗号分隔） <input id="pf-inst" /></label>
+              </div>
+              <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border-soft);">
+                <div style="font-size:12px;color:#a5b4fc;font-weight:600;margin-bottom:10px;">模板专属参数</div>
+                <div id="pf-params" class="grid-2"></div>
+              </div>
+              <label style="margin-top:12px;">系统提示词（System Prompt）
+                <textarea id="pf-prompt" style="min-height:92px;"></textarea>
+              </label>
+              <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border-soft);">
+                <div style="font-size:12px;color:#a5b4fc;font-weight:600;margin-bottom:10px;">语音合成参数（火山 TTS 3.0）</div>
+                <div class="grid-2">
+                  <label>音色选择 <select id="pf-voice"></select></label>
+                  <label>语言 / 方言（自动匹配方言增强） <select id="pf-lang"></select></label>
+                </div>
+                <div class="grid-3" style="margin-top:10px;">
+                  <label><span>语速 (<b id="pv-speed">1.0</b>x)</span> <input id="pf-speed" type="range" min="0.5" max="2.0" step="0.05" oninput="document.getElementById('pv-speed').textContent=this.value" /></label>
+                  <label><span>音量 (<b id="pv-volume">1.0</b>x)</span> <input id="pf-volume" type="range" min="0.5" max="2.0" step="0.05" oninput="document.getElementById('pv-volume').textContent=this.value" /></label>
+                  <label><span>声调 (<b id="pv-pitch">0</b>)</span> <input id="pf-pitch" type="range" min="-12" max="12" step="1" oninput="document.getElementById('pv-pitch').textContent=this.value" /></label>
+                </div>
+                <div style="display:flex;gap:10px;margin-top:12px;align-items:center;flex-wrap:wrap;">
+                  <input id="pf-test-text" style="flex:1;min-width:220px;" value="嗨，我是 EchoSoul，今天过得怎么样？" />
+                  <button class="btn secondary sm" id="pf-tts-btn" onclick="testPersonaTTS()">试听音色</button>
+                </div>
+                <div id="pf-tts-wrap" style="display:none;align-items:center;gap:10px;margin-top:10px;padding:8px 12px;background:var(--surface-soft,#f4f6fa);border:1px solid var(--border,#e5e7eb);border-radius:10px;">
+                  <audio id="pf-tts-audio" controls style="flex:1;height:32px;"></audio>
+                  <a id="pf-tts-dl" class="btn secondary sm" download="echosoul-tts-preview.mp3" style="text-decoration:none;">下载音频</a>
+                </div>
+              </div>
+            </div>
+            <div class="card" style="margin-top:16px;">
+              <div class="card-header">
+                <h3 class="card-title" id="spk-card-title">声纹管理（ERes2Net Large zh-cn）</h3>
+                <button class="btn secondary sm" onclick="loadSpeakers()">刷新</button>
+              </div>
+              <p style="font-size:12px;color:var(--muted);margin:0 0 12px;">建议自然连续说 <strong>8~12 秒</strong>（覆盖正常语速和不同音节最稳）。同一人多次录入会自动平均融合；未录入的新朋友在聊熟后 AI 也会主动问名字并自动记住。</p>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                  <input id="spk-name" style="width:140px;" placeholder="姓名，如：鲨鲨" />
+                  <select id="spk-dur" style="width:auto;padding:7px 10px;font-size:13px;">
+                    <option value="5">5 秒（快速）</option>
+                    <option value="8" selected>8 秒（推荐）</option>
+                    <option value="12">12 秒（超稳）</option>
+                  </select>
+                  <button class="btn secondary sm" id="spk-rec-btn" onclick="toggleSpeakerRecord()">🎙️ 开始录音录入</button>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                  <input id="spk-file" type="file" accept="audio/*" style="width:240px;" />
+                  <button class="btn sm" onclick="uploadSpeakerAudio()">上传音频录入</button>
+                </div>
+              </div>
+              <div id="spk-rec-panel" style="display:none;background:var(--surface-soft,#f4f6fa);border:1px solid var(--border,#e5e7eb);border-radius:10px;padding:12px;margin-bottom:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                  <span id="spk-rec-status" style="font-size:13px;font-weight:600;color:#2563eb;">● 正在录音…</span>
+                  <span id="spk-rec-countdown" style="font-size:13px;font-variant-numeric:tabular-nums;color:var(--text,#111827);font-weight:600;">剩余 8.0 秒</span>
+                </div>
+                <div style="height:8px;background:#e5e7eb;border-radius:999px;overflow:hidden;margin-bottom:8px;">
+                  <div id="spk-rec-bar" style="height:100%;width:0%;background:linear-gradient(90deg,#3b82f6,#10b981);transition:width 0.08s linear;"></div>
+                </div>
+                <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">
+                  <span style="font-size:11px;color:var(--muted);white-space:nowrap;">麦克风音量</span>
+                  <div style="flex:1;height:6px;background:#e5e7eb;border-radius:999px;overflow:hidden;">
+                    <div id="spk-rec-level" style="height:100%;width:0%;background:#10b981;transition:width 0.06s linear;"></div>
+                  </div>
+                </div>
+                <div style="font-size:12px;color:var(--muted);">推荐朗读：“你好小蜜，今天天气怎么样，帮我看看明天有什么安排，顺便放一首好听的歌。”</div>
+              </div>
+              <div id="spk-list"></div>
+            </div>
+          </div>
+
+          <!-- Tab 4: 模型中心（极简下拉式） -->
+          <div id="tab-models" class="tab-page">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">大语言模型配置</h3>
+                  <div class="card-desc">选择平台并填入 API Key 与模型 ID 即可立即使用，其余参数均为可选</div>
+                </div>
+                <div style="display:flex;gap:8px;">
+                  <button class="btn secondary sm" onclick="testQuickLLM()">测试连通性</button>
+                  <button class="btn sm" onclick="saveQuickLLM()">保存并启用</button>
+                </div>
+              </div>
+              <div class="grid-3">
+                <label>模型平台
+                  <select id="ql-provider" onchange="onQuickProviderChange()">
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="qwen">通义千问 Qwen</option>
+                    <option value="openai">OpenAI</option>
+                    <option value="gemini">Google Gemini</option>
+                    <option value="custom">自定义 OpenAI 兼容</option>
+                  </select>
+                </label>
+                <label>API Key
+                  <input id="ql-key" type="password" placeholder="sk-..." />
+                </label>
+                <label>模型 ID
+                  <input id="ql-model" placeholder="deepseek-chat" />
+                </label>
+              </div>
+              <details style="margin-top:14px;border-top:1px solid var(--border-soft);padding-top:12px;">
+                <summary style="cursor:pointer;font-size:12px;color:var(--muted);font-weight:500;">高级参数（可选）</summary>
+                <div class="grid-3" style="margin-top:12px;">
+                  <label style="grid-column:1/3;">API Base URL（留空使用平台默认地址）
+                    <input id="ql-url" placeholder="https://api.deepseek.com" />
+                  </label>
+                  <label>思考深度
+                    <select id="ql-depth">
+                      <option value="off">关闭</option>
+                      <option value="low">低</option>
+                      <option value="medium">中</option>
+                      <option value="high">高</option>
+                    </select>
+                  </label>
+                  <label>温度 (Temperature) <input id="ql-temp" type="number" step="0.05" value="0.65" /></label>
+                  <label>Max Tokens <input id="ql-max" type="number" value="800" /></label>
+                </div>
+              </details>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">语音服务凭证与接入地址</h3>
+                <button class="btn sm" onclick="saveGlobalSettings()">保存设置</button>
+              </div>
+              <div class="grid-2">
+                <label>火山 TTS 3.0 API Key <input id="set-tts-key" type="password" /></label>
+                <label>设备 WebSocket 接入地址 <input id="set-ws-url" /></label>
+                <label>唤醒开场白风格（留空由 AI 每次实时生成） <input id="set-wake-greet" placeholder="例如：俏皮简短应一声（留空更自然）" /></label>
+                <label style="grid-column:1/-1;">自定义唤醒词（直接打中文，逗号分隔，自动转拼音并同步到设备，重启生效） <input id="set-wake-words" placeholder="小灵小灵,你好小灵,小灵你好" /></label>
+                <label style="display:flex;align-items:center;gap:8px;flex-direction:row;margin-top:20px;">
+                  <input id="set-proactive-on" type="checkbox" style="width:auto;" /> 开启闲时主动找我聊天
+                </label>
+                <label>主动聊天开始小时 (0-23) <input id="set-proactive-start" type="number" min="0" max="23" /></label>
+                <label>主动聊天结束小时 (0-23) <input id="set-proactive-end" type="number" min="0" max="23" /></label>
+                <label>最短间隔（分钟） <input id="set-proactive-min" type="number" min="5" max="720" /></label>
+                <label>最长间隔（分钟） <input id="set-proactive-max" type="number" min="5" max="720" /></label>
+                <label style="grid-column:1/-1;">主动聊天自定义提示词（留空用默认朋友式搭话） <input id="set-proactive-prompt" placeholder="例如：像好朋友一样随口问我在干嘛、提醒喝水或聊聊今天心情，1句以内" /></label>
+              </div>
+            </div>
+            <div class="card" style="margin-top:16px;">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">高德地图 MCP（官方直连）</h3>
+                  <div class="card-desc">填入高德 Web 服务 API Key 并启用即可支持精准天气、周边美食/地点搜索、驾车/步行/骑行/公交路线耗时</div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn secondary sm" onclick="locateHomeWithAmap()">📍 定位当前位置</button>
+                  <button class="btn secondary sm" onclick="testAmapMcp()">测试连通性</button>
+                  <button class="btn sm" onclick="saveAmapMcp()">保存高德配置</button>
+                </div>
+              </div>
+              <div class="grid-2">
+                <label style="display:flex;align-items:center;gap:8px;flex-direction:row;">
+                  <input id="set-amap-on" type="checkbox" style="width:auto;" /> 启用高德地图 MCP
+                </label>
+                <label>默认城市（可选） <input id="set-amap-city" placeholder="如：洛阳" /></label>
+                <label style="grid-column:1 / -1;">高德 API Key（无需密钥） <input id="set-amap-key" type="password" placeholder="填写高德开放平台 Web 服务 Key" /></label>
+                <label style="grid-column:1 / -1;">已保存精确位置（用于“附近/我现在去哪怎么走”） <input id="set-amap-addr" readonly placeholder="点击右上角「定位当前位置」自动获取（ESP32 无 GPS 模块）" /></label>
+              </div>
+              <div id="amap-status" style="margin-top:8px;font-size:12px;color:var(--muted);"></div>
+            </div>
+            <div class="card" style="margin-top:16px;">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">通用 MCP 扩展中心（填 URL 热插拔）</h3>
+                  <div class="card-desc">内置免费免 Key：✅ 12306 高铁/动车余票 &nbsp;·&nbsp; ✅ 中国法定节假日/调休实时查询；也可填任意 Streamable HTTP MCP URL 热插拔</div>
+                </div>
+                <button class="btn secondary sm" onclick="loadMcpServers()">刷新</button>
+              </div>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <label>服务名称 <input id="mcp-name" placeholder="如：飞书通知 / HomeAssistant" /></label>
+                <label>Authorization（可选） <input id="mcp-auth" type="password" placeholder="Bearer xxx 或留空" /></label>
+                <label style="grid-column:1 / -1;">MCP Streamable HTTP URL <input id="mcp-url" placeholder="https://example.com/mcp?key=xxx" /></label>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;">
+                <button class="btn secondary sm" onclick="testCustomMcp()">测试连接</button>
+                <button class="btn sm" onclick="addCustomMcp()">添加并启用</button>
+                <span id="mcp-test-msg" style="font-size:12px;color:var(--muted);"></span>
+              </div>
+              <div id="mcp-server-list"></div>
+            </div>
+          </div>
+
+          <!-- Tab 5: 对话与记忆 -->
+          <div id="tab-data" class="tab-page">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">长期记忆库</h3>
+                  <div class="card-desc">系统会在空闲时每 5 分钟自动总结对话中的有效信息，也可手动触发</div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <button class="btn secondary sm" onclick="triggerSummarizeMemory()">立即总结记忆</button>
+                  <input id="mem-search" placeholder="搜索记忆…" style="width:160px;padding:5px 10px;" oninput="loadMemories()" />
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;margin-bottom:10px;">
+                <input id="mem-new" placeholder="添加长期记忆…" onkeydown="if(event.key==='Enter')addMemory()" />
+                <button class="btn sm" onclick="addMemory()">添加</button>
+              </div>
+              <div id="mem-list" style="max-height:260px;overflow-y:auto;"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">完整对话记录</h3>
+                <div style="display:flex;gap:8px;">
+                  <input id="msg-search" placeholder="搜索对话…" style="width:180px;padding:5px 10px;" oninput="loadMessages()" />
+                  <button class="btn danger" onclick="clearAllMessages()">清空全部</button>
+                </div>
+              </div>
+              <div id="msg-list" style="max-height:380px;overflow-y:auto;"></div>
+            </div>
+          </div>
+
+          <!-- Tab 6: 定时提醒 -->
+          <div id="tab-reminders" class="tab-page">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">主动定时提醒</h3>
+                  <div class="card-desc">到点后由 AI 自动生成自然朋友语气，设备待机状态下也会主动开口</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+                <input id="rem-time" type="datetime-local" style="width:200px;" />
+                <input id="rem-text" style="flex:1;min-width:160px;" placeholder="提醒事项，如：下午三点开会" />
+                <button class="btn sm" onclick="addReminder()">新建提醒</button>
+              </div>
+              <div id="rem-list"></div>
+            </div>
+          </div>
+
+          <!-- Tab 7: 系统与安全 -->
+          <div id="tab-security" class="tab-page">
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-header"><h3 class="card-title">注册与访问策略</h3></div>
+                <label style="flex-direction:row;align-items:center;gap:8px;">
+                  <input id="set-allow-reg" type="checkbox" style="width:16px;height:16px;" />
+                  <span>允许公开注册新账号（公网部署建议保持关闭）</span>
+                </label>
+                <div style="margin-top:14px;"><button class="btn sm" onclick="saveGlobalSettings()">保存策略</button></div>
+              </div>
+              <div class="card">
+                <div class="card-header"><h3 class="card-title">修改管理员密码</h3></div>
+                <div style="display:flex;flex-direction:column;gap:10px;">
+                  <label>原密码 <input id="pw-old" type="password" /></label>
+                  <label>新密码（至少 6 位） <input id="pw-new" type="password" /></label>
+                  <button class="btn sm" onclick="changePassword()">更新密码</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设备配置弹窗 -->
+  <div id="dev-modal" class="modal-mask" onclick="if(event.target===this)closeDevModal()">
+    <div class="modal">
+      <div class="card-header">
+        <h3 class="card-title">配置设备 <span id="dm-mac" class="badge" style="margin-left:6px;"></span></h3>
+        <button class="btn secondary sm" onclick="closeDevModal()">关闭</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <label>设备名称 <input id="dm-name" /></label>
+        <label>双工模式
+          <select id="dm-duplex">
+            <option value="full">全双工（支持插话打断 + 回声文本过滤）</option>
+            <option value="half">半双工（播报期间闭麦）</option>
+          </select>
+        </label>
+        <label>屏幕分辨率 / 样式（设备同步并写入 NVS，重启不丢失）
+          <select id="dm-screen"></select>
+        </label>
+        <label>状态灯效（WS2812 RGB GPIO48）
+          <select id="dm-led"></select>
+        </label>
+        <label>使用模型（每台设备可独立指定）
+          <select id="dm-llm">
+            <option value="">跟随账户默认模型</option>
+          </select>
+        </label>
+        <label><span>硬件音量 (<b id="dm-vol-val">70</b>%)</span>
+          <input id="dm-vol" type="range" min="10" max="100" oninput="document.getElementById('dm-vol-val').textContent=this.value" />
+        </label>
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:8px;">
+          <button class="btn secondary" onclick="closeDevModal()">取消</button>
+          <button class="btn" onclick="submitDevModal()">保存并下发</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function esc(v) {
+      return String(v == null ? '' : v)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    let BOOT = null;
+    let DEVICES = [];
+    let EDIT_DEV_ID = null;
+    let PERSONAS = [];
+    let EDITING_PERSONA = null;
+    let LAST_REPLY = '', LAST_INST = [];
+
+    function toast(msg, err = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = err ? 'toast err' : 'toast';
+      if (msg) setTimeout(() => { if (el.textContent === msg) el.textContent = ''; }, 3200);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, { headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }, ...opts });
+      if (res.status === 401 && !url.includes('/api/auth/login')) { showLogin(); throw new Error('请先登录'); }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `请求失败 (${res.status})`);
+      return data;
+    }
+
+    function showLogin() { document.getElementById('login-screen').style.display = 'flex'; document.getElementById('app-shell').style.display = 'none'; }
+    function showApp() { document.getElementById('login-screen').style.display = 'none'; document.getElementById('app-shell').style.display = 'block'; }
+
+    async function doLogin() {
+      const msg = document.getElementById('login-msg'); msg.textContent = '';
+      try {
+        await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ username: document.getElementById('login-user').value.trim(), password: document.getElementById('login-pass').value }) });
+        await initApp();
+      } catch (e) { msg.textContent = e.message; }
+    }
+    async function doRegister() {
+      const msg = document.getElementById('login-msg'); msg.textContent = '';
+      try {
+        await api('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: document.getElementById('login-user').value.trim(), password: document.getElementById('login-pass').value }) });
+        msg.className = 'toast'; msg.textContent = '注册成功，请登录';
+      } catch (e) { msg.className = 'toast err'; msg.textContent = e.message; }
+    }
+    async function doLogout() { await fetch('/api/auth/logout', { method: 'POST' }); showLogin(); }
+
+    function switchTab(id, el) {
+      document.querySelectorAll('.tab-page').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+      const page = document.getElementById('tab-' + id);
+      if (!page) return;
+      page.classList.add('active');
+      const navEl = el || document.querySelector(`.nav-item[data-tab="${id}"]`);
+      if (navEl) {
+        navEl.classList.add('active');
+        document.getElementById('top-title').textContent = navEl.textContent.replace(/^.\s/, '');
+      }
+      try { localStorage.setItem('echosoul_tab', id); } catch {}
+      if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
+      if (id === 'overview') loadDashboard();
+      if (id === 'devices') loadDevicesPage();
+      if (id === 'persona') { loadPersonas(); loadSpeakers(); }
+      if (id === 'models') { loadLLMs(); loadSettings(); }
+      if (id === 'data') { loadMemories(); loadMessages(); }
+      if (id === 'reminders') loadReminders();
+      if (id === 'security') loadSettings();
+    }
+
+    function fillSelect(id, opts) { document.getElementById(id).innerHTML = opts.map(o => `<option value="${o.v}">${o.t}</option>`).join(''); }
+
+    async function initApp() {
+      try { BOOT = await api('/api/bootstrap'); } catch { showLogin(); return; }
+      showApp();
+      document.getElementById('cur-user').textContent = `${BOOT.user.username} · ${BOOT.user.role}`;
+      fillSelect('pf-template', BOOT.templates.map(t => ({ v: t.type, t: t.name })));
+      fillSelect('pf-style', BOOT.speaking_styles.map(s => ({ v: s.id, t: `${s.name}` })));
+      fillSelect('pf-tone', BOOT.tone_presets.map(t => ({ v: t.id, t: t.name })));
+      fillSelect('pf-voice', BOOT.voices.map(v => ({ v: v.id, t: v.name })));
+      fillSelect('pf-lang', BOOT.languages.map(l => ({ v: l.code, t: l.name })));
+      fillSelect('dm-screen', BOOT.screen_styles.map(s => ({ v: s.id, t: s.name })));
+      fillSelect('dm-led', (BOOT.led_modes || []).map(l => ({ v: l.id, t: l.name })));
+      const savedTab = (location.hash || '').replace('#', '') || (() => { try { return localStorage.getItem('echosoul_tab'); } catch { return ''; } })() || 'overview';
+      if (document.getElementById('tab-' + savedTab)) switchTab(savedTab);
+      else loadDashboard();
+      if (!window._autoPollTimer) {
+        window._autoPollTimer = setInterval(() => {
+          if (document.getElementById('app-shell').style.display !== 'block') return;
+          if (document.getElementById('tab-overview').classList.contains('active')) loadDashboard();
+          else if (document.getElementById('tab-devices').classList.contains('active')) loadDevicesPage();
+        }, 10000);
+      }
+    }
+
+    function styleName(id) {
+      const s = (BOOT.screen_styles || []).find(x => x.id === id);
+      return s ? s.name : id;
+    }
+
+    function renderDevicesTable(containerId, list) {
+      if (!list.length) { document.getElementById(containerId).innerHTML = '<div style="color:var(--muted);padding:12px;">暂无设备接入</div>'; return; }
+      document.getElementById(containerId).innerHTML = `
+        <table>
+          <thead><tr><th>状态</th><th>设备名称</th><th>MAC 地址</th><th>芯片规格</th><th>双工模式</th><th>屏幕样式</th><th>音量</th><th style="text-align:right;">操作</th></tr></thead>
+          <tbody>
+            ${list.map(d => `
+              <tr>
+                <td><span class="status-pill ${d.online ? 'on' : ''}"><span class="status-dot"></span>${d.last_seen_text}</span></td>
+                <td><b>${d.name}</b></td>
+                <td><span class="badge">${d.mac}</span></td>
+                <td><span class="badge">${d.chip_info || '待上报'}</span></td>
+                <td><span class="badge accent">${d.duplex_mode === 'full' ? '全双工' : '半双工'}</span></td>
+                <td style="color:var(--muted);">${styleName(d.screen_style)}</td>
+                <td>${d.speaker_volume}%</td>
+                <td style="text-align:right;"><button class="btn secondary sm" onclick="openDevModal(${d.id})">配置</button></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>`;
+    }
+
+    async function loadDashboard() {
+      const d = await api('/api/dashboard');
+      DEVICES = d.devices || [];
+      const onlineCnt = DEVICES.filter(x => x.online).length;
+      document.getElementById('st-online').textContent = `${onlineCnt} / ${DEVICES.length}`;
+      document.getElementById('st-llm').textContent = d.active_llm ? d.active_llm.model : '未配置';
+      document.getElementById('st-msg').textContent = d.stats.messages;
+      document.getElementById('st-mem').textContent = d.stats.memories;
+      renderDevicesTable('overview-devices-table', DEVICES);
+      const chatSel = document.getElementById('chat-device-select');
+      if (chatSel) {
+        const prev = chatSel.value;
+        chatSel.innerHTML = DEVICES.map(x => `<option value="${x.mac}">${x.name} (${x.online ? '在线' : '离线'})</option>`).join('')
+          + '<option value="web">仅网页模拟测试</option>';
+        if (prev && Array.from(chatSel.options).some(o => o.value === prev)) chatSel.value = prev;
+      }
+    }
+
+    async function loadDevicesPage() {
+      const d = await api('/api/devices');
+      DEVICES = d.items || [];
+      renderDevicesTable('devices-table', DEVICES);
+    }
+
+    async function openDevModal(id) {
+      const d = DEVICES.find(x => x.id === id);
+      if (!d) return;
+      EDIT_DEV_ID = id;
+      try {
+        const ld = await api('/api/llms');
+        const sel = document.getElementById('dm-llm');
+        sel.innerHTML = '<option value="">跟随账户默认模型</option>' +
+          (ld.items || []).map(m => `<option value="${m.id}">${m.name} (${m.model})</option>`).join('');
+        sel.value = d.llm_config_id ? String(d.llm_config_id) : '';
+      } catch {}
+      document.getElementById('dm-mac').textContent = d.mac;
+      document.getElementById('dm-name').value = d.name;
+      document.getElementById('dm-duplex').value = d.duplex_mode;
+      document.getElementById('dm-screen').value = d.screen_style;
+      document.getElementById('dm-led').value = d.led_mode || 'standard';
+      document.getElementById('dm-vol').value = d.speaker_volume;
+      document.getElementById('dm-vol-val').textContent = d.speaker_volume;
+      document.getElementById('dev-modal').classList.add('show');
+    }
+    function closeDevModal() { document.getElementById('dev-modal').classList.remove('show'); }
+    async function submitDevModal() {
+      await api(`/api/devices/${EDIT_DEV_ID}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: document.getElementById('dm-name').value.trim(),
+          duplex_mode: document.getElementById('dm-duplex').value,
+          screen_style: document.getElementById('dm-screen').value,
+          led_mode: document.getElementById('dm-led').value,
+          llm_config_id: document.getElementById('dm-llm').value || null,
+          speaker_volume: Number(document.getElementById('dm-vol').value),
+        }),
+      });
+      closeDevModal();
+      toast('已保存，设备将在 10 秒内自动同步并写入 Flash');
+      loadDashboard();
+      if (document.getElementById('tab-devices').classList.contains('active')) loadDevicesPage();
+    }
+
+    async function sendQuickChat() {
+      const inp = document.getElementById('chat-input');
+      const btn = document.getElementById('chat-btn');
+      const message = inp.value.trim(); if (!message) return;
+      const device_mac = (document.getElementById('chat-device-select') || {}).value || 'web';
+      btn.disabled = true; document.getElementById('chat-output').textContent = '思考中…';
+      try {
+        const d = await api('/api/chat', { method: 'POST', body: JSON.stringify({ message, device_mac }) });
+        LAST_REPLY = d.reply; LAST_INST = d.instructions || [];
+        document.getElementById('chat-meta').innerHTML =
+          `情绪：<b>${d.emotion}</b> · 语气：<b>${LAST_INST.join('、')}</b> · 动作：<b>${d.action}</b>` +
+          (d.memory_add ? ` · 已记住：<b>${d.memory_add}</b>` : '') +
+          (d.reminder_add ? ` · 已定时：<b>${d.reminder_add.time} ${d.reminder_add.text}</b>` : '') +
+          ` <button class="btn sm secondary" style="margin-left:8px;" onclick="playAudio(LAST_REPLY, LAST_INST)">▶ 播报</button>`;
+        document.getElementById('chat-output').textContent = d.reply;
+      } catch (e) { document.getElementById('chat-output').textContent = '出错：' + e.message; }
+      finally { btn.disabled = false; }
+    }
+
+    async function playAudio(text, instructions) {
+      toast('正在合成语音…');
+      const res = await fetch('/api/tts/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, instructions }) });
+      if (!res.ok) { const d = await res.json().catch(() => ({})); toast(d.detail || 'TTS 失败', true); return; }
+      const audio = document.getElementById('global-audio');
+      audio.src = URL.createObjectURL(await res.blob());
+      audio.style.display = 'inline-block'; audio.play().catch(() => {}); toast('播报中');
+    }
+
+    // 角色与语音
+    async function loadPersonas() {
+      const d = await api('/api/personas'); PERSONAS = d.items || [];
+      document.getElementById('persona-pills').innerHTML = PERSONAS.map(p =>
+        `<div class="pill ${EDITING_PERSONA && EDITING_PERSONA.id === p.id ? 'active' : ''}" onclick="selectPersona(${p.id})">${p.is_active ? '● ' : ''}${p.name}</div>`
+      ).join('');
+      if (!EDITING_PERSONA && PERSONAS.length) selectPersona(PERSONAS[0].id);
+    }
+    function selectPersona(id) {
+      EDITING_PERSONA = PERSONAS.find(x => x.id === id); if (!EDITING_PERSONA) return;
+      document.getElementById('pf-name').value = EDITING_PERSONA.name;
+      document.getElementById('pf-template').value = EDITING_PERSONA.template_type;
+      document.getElementById('pf-style').value = EDITING_PERSONA.speaking_style;
+      document.getElementById('pf-tone').value = EDITING_PERSONA.tone_preset;
+      document.getElementById('pf-inst').value = EDITING_PERSONA.instructions || '';
+      document.getElementById('pf-prompt').value = EDITING_PERSONA.system_prompt || '';
+      document.getElementById('pf-voice').value = EDITING_PERSONA.voice_id;
+      document.getElementById('pf-lang').value = EDITING_PERSONA.language_code;
+      document.getElementById('pf-speed').value = EDITING_PERSONA.speed ?? 1.0;
+      document.getElementById('pv-speed').textContent = EDITING_PERSONA.speed ?? 1.0;
+      document.getElementById('pf-volume').value = EDITING_PERSONA.volume ?? 1.0;
+      document.getElementById('pv-volume').textContent = EDITING_PERSONA.volume ?? 1.0;
+      document.getElementById('pf-pitch').value = EDITING_PERSONA.pitch ?? 0;
+      document.getElementById('pv-pitch').textContent = EDITING_PERSONA.pitch ?? 0;
+      renderPersonaParamFields();
+      document.querySelectorAll('#persona-pills .pill').forEach((el, idx) => el.classList.toggle('active', PERSONAS[idx] && PERSONAS[idx].id === id));
+    }
+    function onTemplateChange() {
+      const tpl = BOOT.templates.find(t => t.type === document.getElementById('pf-template').value) || BOOT.templates[0];
+      document.getElementById('pf-style').value = tpl.default_style;
+      document.getElementById('pf-tone').value = tpl.default_tone;
+      document.getElementById('pf-voice').value = tpl.default_voice;
+      document.getElementById('pf-prompt').value = tpl.prompt_base;
+      const tone = (BOOT.tone_presets || []).find(x => x.id === tpl.default_tone);
+      if (tone) document.getElementById('pf-inst').value = (tone.instructions || []).join('，');
+      renderPersonaParamFields(true);
+      if (tpl.default_screen_style) {
+        const sn = styleName(tpl.default_screen_style);
+        const ln = ((BOOT.led_modes || []).find(l => l.id === tpl.default_led_mode) || {}).name || tpl.default_led_mode || '';
+        toast(`已匹配模板：${sn}${ln ? ' / ' + ln : ''}（点击「启用」自动同步到设备）`);
+      }
+    }
+    function renderPersonaParamFields(forceDefaults = false) {
+      const tpl = BOOT.templates.find(t => t.type === document.getElementById('pf-template').value) || BOOT.templates[0];
+      const cur = (EDITING_PERSONA && EDITING_PERSONA.params) || {};
+      document.getElementById('pf-params').innerHTML = (tpl.fields || []).map(f => {
+        const defVal = f.default !== undefined ? f.default : '';
+        const val = forceDefaults ? defVal : ((cur[f.key] !== undefined && cur[f.key] !== '') ? cur[f.key] : defVal);
+        if (f.type === 'select') return `<label>${f.label}<select class="pf-param" data-key="${f.key}">${f.options.map(o => `<option value="${o}" ${val === o ? 'selected' : ''}>${o}</option>`).join('')}</select></label>`;
+        if (f.type === 'textarea') return `<label style="grid-column:1/-1;">${f.label}<textarea class="pf-param" data-key="${f.key}">${val}</textarea></label>`;
+        return `<label>${f.label}<input class="pf-param" data-key="${f.key}" type="${f.type || 'text'}" value="${String(val).replace(/"/g, '&quot;')}" /></label>`;
+      }).join('');
+    }
+    function collectPersona() {
+      const params = {}; document.querySelectorAll('.pf-param').forEach(el => params[el.dataset.key] = el.value);
+      return {
+        name: document.getElementById('pf-name').value.trim(),
+        template_type: document.getElementById('pf-template').value,
+        speaking_style: document.getElementById('pf-style').value,
+        tone_preset: document.getElementById('pf-tone').value,
+        instructions: document.getElementById('pf-inst').value.trim(),
+        system_prompt: document.getElementById('pf-prompt').value.trim(),
+        params,
+        voice_id: document.getElementById('pf-voice').value,
+        language_code: document.getElementById('pf-lang').value,
+        speed: Number(document.getElementById('pf-speed').value),
+        volume: Number(document.getElementById('pf-volume').value),
+        pitch: Number(document.getElementById('pf-pitch').value),
+      };
+    }
+    async function saveCurrentPersona() { if (!EDITING_PERSONA) return; await api(`/api/personas/${EDITING_PERSONA.id}`, { method: 'PUT', body: JSON.stringify(collectPersona()) }); toast('角色已保存'); loadPersonas(); }
+    async function activateCurrentPersona() {
+      if (!EDITING_PERSONA) return;
+      const res = await api(`/api/personas/${EDITING_PERSONA.id}/activate`, { method: 'POST' });
+      const sn = res.synced_screen_style ? styleName(res.synced_screen_style) : '';
+      toast(sn ? `已启用角色，并自动同步屏幕：${sn}` : '已启用该角色');
+      await loadPersonas();
+      if (typeof loadDevicesPage === 'function') await loadDevicesPage();
+    }
+    async function newPersona() {
+      const res = await api('/api/personas', { method: 'POST', body: JSON.stringify({ template_type: 'daily_friend', name: '新对话伙伴' }) });
+      EDITING_PERSONA = null; await loadPersonas(); selectPersona(res.id);
+    }
+    async function deleteCurrentPersona() {
+      if (!EDITING_PERSONA || PERSONAS.length <= 1) { toast('至少保留一个角色', true); return; }
+      await api(`/api/personas/${EDITING_PERSONA.id}`, { method: 'DELETE' }); EDITING_PERSONA = null; toast('已删除'); loadPersonas();
+    }
+    async function testPersonaTTS() {
+      const f = collectPersona();
+      const text = document.getElementById('pf-test-text').value.trim();
+      const btn = document.getElementById('pf-tts-btn');
+      if (btn) { btn.disabled = true; btn.textContent = '合成中…'; }
+      try {
+        toast('正在合成试听…');
+        const res = await fetch('/api/tts/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, voice_id: f.voice_id, language_code: f.language_code, speed: f.speed, volume: f.volume, pitch: f.pitch, instructions: f.instructions }) });
+        if (!res.ok) { const d = await res.json().catch(() => ({})); toast(d.detail || 'TTS 失败', true); return; }
+        const blobUrl = URL.createObjectURL(await res.blob());
+        const wrap = document.getElementById('pf-tts-wrap');
+        const audio = document.getElementById('pf-tts-audio');
+        const dl = document.getElementById('pf-tts-dl');
+        audio.src = blobUrl;
+        if (dl) { dl.href = blobUrl; dl.download = `${(f.name || 'echosoul')}-试听.mp3`; }
+        if (wrap) wrap.style.display = 'flex';
+        audio.play().catch(() => {});
+        toast('播放试听中');
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '试听音色'; }
+      }
+    }
+
+    async function bindNewDevice() {
+      const code = prompt('请输入设备屏幕/语音播报的 6 位数字绑定码：');
+      if (!code || !code.trim()) return;
+      const name = prompt('给设备起个名称：', '我的 EchoSoul 终端') || '我的 EchoSoul 终端';
+      try {
+        const res = await api('/api/devices/bind', { method: 'POST', body: JSON.stringify({ code: code.trim(), name: name.trim() }) });
+        toast(`绑定成功：${res.name} (${res.mac})`);
+        loadDevicesPage();
+        loadDashboard();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    // 模型中心（极简下拉式）
+    let ALL_LLMS = [];
+    const PROVIDER_DEFAULTS = {
+      deepseek: { url: 'https://api.deepseek.com', model: 'deepseek-chat' },
+      qwen: { url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+      openai: { url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+      gemini: { url: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash' },
+      custom: { url: 'https://api.example.com/v1', model: '' },
+    };
+    async function loadLLMs() {
+      const d = await api('/api/llms');
+      ALL_LLMS = d.items || [];
+      const active = ALL_LLMS.find(x => x.is_active) || ALL_LLMS[0];
+      if (active) {
+        document.getElementById('ql-provider').value = active.provider;
+        fillQuickLLM(active);
+      }
+    }
+    function fillQuickLLM(m) {
+      const def = PROVIDER_DEFAULTS[m.provider] || PROVIDER_DEFAULTS.custom;
+      document.getElementById('ql-key').value = m.api_key || '';
+      document.getElementById('ql-model').value = m.model || def.model;
+      document.getElementById('ql-url').value = m.base_url || def.url;
+      document.getElementById('ql-depth').value = m.thinking_depth || 'off';
+      document.getElementById('ql-temp').value = m.temperature ?? 0.65;
+      document.getElementById('ql-max').value = m.max_tokens ?? 800;
+    }
+    function onQuickProviderChange() {
+      const p = document.getElementById('ql-provider').value;
+      const existing = ALL_LLMS.find(x => x.provider === p);
+      if (existing) fillQuickLLM(existing);
+      else fillQuickLLM({ provider: p, api_key: '', ...(PROVIDER_DEFAULTS[p] || {}) });
+    }
+    async function saveQuickLLM() {
+      const res = await api('/api/llms/quick-save', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: document.getElementById('ql-provider').value,
+          api_key: document.getElementById('ql-key').value.trim(),
+          model: document.getElementById('ql-model').value.trim(),
+          base_url: document.getElementById('ql-url').value.trim(),
+          thinking_depth: document.getElementById('ql-depth').value,
+          temperature: Number(document.getElementById('ql-temp').value || 0.65),
+          max_tokens: Number(document.getElementById('ql-max').value || 800),
+        }),
+      });
+      toast('已保存并启用当前模型');
+      await loadLLMs();
+      return res.id;
+    }
+    async function testQuickLLM() {
+      toast('正在测试连通性…');
+      try {
+        const lid = await saveQuickLLM();
+        const d = await api(`/api/llms/${lid}/test`, { method: 'POST' });
+        toast('连通成功：' + d.reply);
+      } catch (e) { toast(e.message, true); }
+    }
+    async function triggerSummarizeMemory() {
+      toast('正在总结近期对话记忆…');
+      try {
+        const d = await api('/api/memories/summarize', { method: 'POST' });
+        toast(d.added && d.added.length ? `已新增 ${d.added.length} 条记忆` : '暂无需要新增的新记忆');
+        loadMemories();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function loadSettings() {
+      const s = await api('/api/settings');
+      document.getElementById('set-tts-key').value = s.tts_api_key || '';
+      document.getElementById('set-ws-url').value = s.public_ws_url || '';
+      document.getElementById('set-wake-greet').value = s.wake_greeting ?? '';
+      const wwEl = document.getElementById('set-wake-words');
+      if (wwEl) wwEl.value = s.wake_words_zh || '小灵小灵,你好小灵,小灵你好';
+      document.getElementById('set-proactive-on').checked = (s.proactive_chat_enabled !== false);
+      document.getElementById('set-proactive-start').value = s.proactive_chat_start_hour ?? 9;
+      document.getElementById('set-proactive-end').value = s.proactive_chat_end_hour ?? 22;
+      document.getElementById('set-proactive-min').value = s.proactive_chat_min_minutes ?? 45;
+      document.getElementById('set-proactive-max').value = s.proactive_chat_max_minutes ?? 90;
+      document.getElementById('set-proactive-prompt').value = s.proactive_chat_prompt || '';
+      document.getElementById('set-allow-reg').checked = !!s.allow_registration;
+      document.getElementById('set-amap-on').checked = !!s.amap_mcp_enabled;
+      document.getElementById('set-amap-key').value = s.amap_api_key || '';
+      document.getElementById('set-amap-city').value = s.amap_default_city || '';
+      const addrEl = document.getElementById('set-amap-addr');
+      if (addrEl) addrEl.value = s.amap_home_address ? `${s.amap_home_address} (${s.amap_home_location || ''})` : (s.amap_home_location || '');
+      loadMcpServers();
+    }
+    async function loadMcpServers() {
+      const box = document.getElementById('mcp-server-list');
+      if (!box) return;
+      try {
+        const d = await api('/api/mcp/servers');
+        const list = d.items || [];
+        box.innerHTML = list.length
+          ? list.map(s => `<div class="list-row" style="align-items:center;gap:8px;">
+              <div style="flex:1;min-width:0;">
+                <div style="font-weight:500;">${esc(s.name)} <span style="font-size:11px;color:var(--muted);font-weight:400;">(${(s.tools||[]).length} 个工具)</span></div>
+                <div style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.url)}</div>
+              </div>
+              <button class="btn secondary sm" onclick="toggleMcpServer('${esc(s.id)}', ${!s.enabled}, '${esc(s.url || '')}')">${s.enabled ? '已启用' : '已停用'}</button>
+              <button class="btn danger" onclick="delMcpServer('${esc(s.id)}')">删除</button>
+            </div>`).join('')
+          : '<div style="color:var(--muted);font-size:12px;">暂未挂载自定义外部 MCP（内置的高德、12306、节假日已直接可用）</div>';
+      } catch (e) { box.innerHTML = `<div style="color:var(--muted);font-size:12px;">加载失败：${e.message}</div>`; }
+    }
+    async function testCustomMcp() {
+      const msg = document.getElementById('mcp-test-msg');
+      msg.style.color = 'var(--muted)'; msg.textContent = '测试中…';
+      try {
+        const res = await api('/api/mcp/servers/test', { method: 'POST', body: JSON.stringify({
+          url: document.getElementById('mcp-url').value.trim(),
+          auth_header: document.getElementById('mcp-auth').value.trim(),
+        })});
+        msg.style.color = '#059669'; msg.textContent = `✅ 连通成功，共 ${res.count} 个工具`;
+        toast(`连接成功：${res.count} 个工具`);
+      } catch (e) { msg.style.color = '#dc2626'; msg.textContent = '❌ ' + e.message; toast(e.message, true); }
+    }
+    async function addCustomMcp() {
+      try {
+        const res = await api('/api/mcp/servers', { method: 'POST', body: JSON.stringify({
+          name: document.getElementById('mcp-name').value.trim(),
+          url: document.getElementById('mcp-url').value.trim(),
+          auth_header: document.getElementById('mcp-auth').value.trim(),
+          enabled: true,
+        })});
+        toast(`已添加 MCP（发现 ${res.tools_count || 0} 个工具）`);
+        document.getElementById('mcp-name').value = '';
+        document.getElementById('mcp-url').value = '';
+        document.getElementById('mcp-auth').value = '';
+        loadMcpServers();
+      } catch (e) { toast(e.message, true); }
+    }
+    async function toggleMcpServer(id, enabled, url) {
+      await api('/api/mcp/servers', { method: 'POST', body: JSON.stringify({ id, url, enabled }) });
+      loadMcpServers();
+    }
+    async function delMcpServer(id) {
+      if (!confirm('确认删除该 MCP 服务？')) return;
+      await api('/api/mcp/servers/' + encodeURIComponent(id), { method: 'DELETE' });
+      loadMcpServers();
+    }
+    async function saveAmapMcp() {
+      await api('/api/settings', { method: 'POST', body: JSON.stringify({
+        amap_mcp_enabled: document.getElementById('set-amap-on').checked,
+        amap_api_key: document.getElementById('set-amap-key').value.trim(),
+        amap_default_city: document.getElementById('set-amap-city').value.trim() || '洛阳',
+      })});
+      toast('高德地图 MCP 配置已保存');
+    }
+    async function testAmapMcp() {
+      const st = document.getElementById('amap-status');
+      st.textContent = '正在连接高德 MCP…';
+      try {
+        const res = await api('/api/mcp/amap/test', { method: 'POST', body: JSON.stringify({
+          api_key: document.getElementById('set-amap-key').value.trim(),
+        })});
+        st.style.color = '#059669';
+        st.textContent = `✅ 连接成功 · 共 ${res.count} 个工具可用（天气、周边搜、驾车/步行/骑行/公交规划等）`;
+        toast(`高德 MCP 连通成功（${res.count} 个工具）`);
+      } catch (e) {
+        st.style.color = '#dc2626';
+        st.textContent = '❌ ' + e.message;
+        toast(e.message, true);
+      }
+    }
+    function locateHomeWithAmap() {
+      if (!navigator.geolocation) { toast('当前浏览器不支持定位', true); return; }
+      const st = document.getElementById('amap-status');
+      st.style.color = 'var(--muted)';
+      st.textContent = '正在获取当前精确位置…';
+      navigator.geolocation.getCurrentPosition(async pos => {
+        const loc = `${pos.coords.longitude.toFixed(6)},${pos.coords.latitude.toFixed(6)}`;
+        try {
+          const res = await api('/api/mcp/amap/regeo', { method: 'POST', body: JSON.stringify({
+            location: loc, api_key: document.getElementById('set-amap-key').value.trim(),
+          })});
+          document.getElementById('set-amap-addr').value = res.address ? `${res.address} (${res.location})` : res.location;
+          st.style.color = '#059669';
+          st.textContent = `✅ 已保存精确位置：${res.address || res.location}`;
+          toast('精确位置已保存');
+        } catch (e) { st.style.color = '#dc2626'; st.textContent = '❌ ' + e.message; toast(e.message, true); }
+      }, err => {
+        st.style.color = '#dc2626';
+        st.textContent = '❌ 定位失败：' + err.message;
+        toast('定位失败：' + err.message, true);
+      }, { enableHighAccuracy: true, timeout: 10000 });
+    }
+    async function saveGlobalSettings() {
+      await api('/api/settings', { method: 'POST', body: JSON.stringify({
+        tts_api_key: document.getElementById('set-tts-key').value.trim(),
+        public_ws_url: document.getElementById('set-ws-url').value.trim(),
+        wake_greeting: document.getElementById('set-wake-greet').value.trim(),
+        wake_words_zh: (document.getElementById('set-wake-words') || {}).value ? document.getElementById('set-wake-words').value.trim() : '',
+        proactive_chat_enabled: document.getElementById('set-proactive-on').checked,
+        proactive_chat_start_hour: Number(document.getElementById('set-proactive-start').value || 9),
+        proactive_chat_end_hour: Number(document.getElementById('set-proactive-end').value || 22),
+        proactive_chat_min_minutes: Number(document.getElementById('set-proactive-min').value || 45),
+        proactive_chat_max_minutes: Number(document.getElementById('set-proactive-max').value || 90),
+        proactive_chat_prompt: document.getElementById('set-proactive-prompt').value.trim(),
+        allow_registration: document.getElementById('set-allow-reg').checked,
+      })});
+      toast('系统设置已保存');
+    }
+
+    // 记忆 / 对话 / 提醒
+    async function loadMemories() {
+      const d = await api('/api/memories?q=' + encodeURIComponent(document.getElementById('mem-search').value.trim()));
+      document.getElementById('mem-list').innerHTML = (d.items || []).map(m => `
+        <div class="list-row">
+          <div style="flex:1;"><input id="mem-edit-${m.id}" value="${esc(m.fact || '')}" /><div style="font-size:11px;color:var(--muted);margin-top:4px;">${esc(m.created_at)}</div></div>
+          <button class="btn secondary sm" onclick="saveMemory(${m.id}, ${m.pinned ? 0 : 1})">${m.pinned ? '取消置顶' : '置顶'}</button>
+          <button class="btn sm" onclick="saveMemory(${m.id}, ${m.pinned ? 1 : 0})">存</button>
+          <button class="btn danger" onclick="delMemory(${m.id})">删</button>
+        </div>`).join('') || '<div style="color:var(--muted);font-size:12px;">暂无记录</div>';
+    }
+    async function addMemory() { const i = document.getElementById('mem-new'); if (!i.value.trim()) return; await api('/api/memories', { method: 'POST', body: JSON.stringify({ fact: i.value.trim() }) }); i.value = ''; toast('已添加'); loadMemories(); }
+    async function saveMemory(id, pinned) { await api(`/api/memories/${id}`, { method: 'PUT', body: JSON.stringify({ fact: document.getElementById(`mem-edit-${id}`).value.trim(), pinned }) }); toast('已更新'); loadMemories(); }
+    async function delMemory(id) { await api(`/api/memories/${id}`, { method: 'DELETE' }); loadMemories(); }
+
+    async function loadMessages() {
+      const d = await api('/api/messages?q=' + encodeURIComponent(document.getElementById('msg-search').value.trim()));
+      document.getElementById('msg-list').innerHTML = (d.items || []).map(m => `
+        <div class="list-row">
+          <div style="flex:1;">
+            <div style="font-size:11px;color:var(--muted);margin-bottom:4px;"><span class="badge ${m.role === 'user' ? 'accent' : ''}">${m.role === 'user' ? '我' : 'AI'}</span> ${esc(m.device_mac)} · ${esc(m.created_at)}</div>
+            <input id="msg-edit-${m.id}" value="${esc(m.content || '')}" />
+          </div>
+          <button class="btn sm" onclick="saveMessage(${m.id})">存</button>
+          <button class="btn danger" onclick="delMessage(${m.id})">删</button>
+        </div>`).join('') || '<div style="color:var(--muted);font-size:12px;">暂无对话</div>';
+    }
+    async function saveMessage(id) { await api(`/api/messages/${id}`, { method: 'PUT', body: JSON.stringify({ content: document.getElementById(`msg-edit-${id}`).value.trim() }) }); toast('已更新'); }
+    async function delMessage(id) { await api(`/api/messages/${id}`, { method: 'DELETE' }); loadMessages(); }
+    async function clearAllMessages() { if (!confirm('确认清空全部对话记录？')) return; await api('/api/chat/clear', { method: 'POST' }); toast('已清空'); loadMessages(); }
+
+    let REMINDER_TIMER = null;
+    function parseDueMs(s) {
+      if (!s) return NaN;
+      return new Date(String(s).trim().replace(' ', 'T')).getTime();
+    }
+    function formatCountdown(ms) {
+      if (isNaN(ms)) return '';
+      if (ms <= 0) return '已过期';
+      const total = Math.floor(ms / 1000);
+      const d = Math.floor(total / 86400);
+      const h = Math.floor((total % 86400) / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      const parts = [];
+      if (d > 0) parts.push(`${d}天`);
+      if (d > 0 || h > 0) parts.push(`${h}时`);
+      parts.push(`${String(m).padStart(2, '0')}分`);
+      parts.push(`${String(s).padStart(2, '0')}秒`);
+      return `倒计时 ${parts.join(' ')}`;
+    }
+    function updateReminderCountdowns() {
+      const now = Date.now();
+      document.querySelectorAll('[data-rem-due]').forEach(el => {
+        const status = el.dataset.remStatus;
+        const dueMs = parseDueMs(el.dataset.remDue);
+        if (status === 'spoken') {
+          el.className = 'badge ok';
+          el.textContent = '已播报';
+        } else if (status === 'done') {
+          el.className = 'badge';
+          el.textContent = '已完成';
+        } else if (isNaN(dueMs)) {
+          el.className = 'badge accent';
+          el.textContent = status || '待提醒';
+        } else if (dueMs <= now) {
+          el.className = 'badge';
+          el.style.cssText = 'background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;';
+          el.textContent = '已过期';
+        } else {
+          el.className = 'badge accent';
+          el.style.cssText = '';
+          el.textContent = formatCountdown(dueMs - now);
+        }
+      });
+    }
+    async function loadReminders() {
+      const d = await api('/api/reminders');
+      const repMap = { once: '一次性', daily: '每天', weekly: '每周', monthly: '每月' };
+      document.getElementById('rem-list').innerHTML = (d.items || []).map(r => {
+        const dueMs = parseDueMs(r.due_time);
+        const expired = (r.status !== 'spoken' && r.status !== 'done' && !isNaN(dueMs) && dueMs <= Date.now());
+        const repLabel = repMap[r.repeat_rule || 'once'] || '一次性';
+        return `
+        <div class="list-row" style="flex-direction:column;align-items:stretch;${expired ? 'opacity:0.78;' : ''}">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <input id="rem-due-${r.id}" value="${r.due_time}" style="width:155px;" />
+            <input id="rem-txt-${r.id}" value="${(r.text || '').replace(/"/g, '&quot;')}" style="flex:1;min-width:140px;" />
+            <span class="badge">${repLabel}</span>
+            <span class="badge accent" data-rem-due="${r.due_time}" data-rem-status="${r.status}">计算中…</span>
+            <button class="btn sm" onclick="saveReminder(${r.id}, '${r.status}')">存</button>
+            <button class="btn danger" onclick="delReminder(${r.id})">删</button>
+          </div>
+          <input id="rem-sp-${r.id}" value="${(r.generated_speech || '').replace(/"/g, '&quot;')}" placeholder="AI 生成的朋友式开场白（留空到期自动生成）" style="margin-top:6px;font-size:12px;" />
+        </div>`;
+      }).join('') || '<div style="color:var(--muted);font-size:12px;">暂无提醒</div>';
+      updateReminderCountdowns();
+      if (!REMINDER_TIMER) REMINDER_TIMER = setInterval(updateReminderCountdowns, 1000);
+    }
+    async function addReminder() {
+      const t = document.getElementById('rem-time').value, text = document.getElementById('rem-text').value.trim();
+      if (!t || !text) return;
+      await api('/api/reminders', { method: 'POST', body: JSON.stringify({ due_time: t.replace('T', ' ').slice(0, 16), text }) });
+      document.getElementById('rem-text').value = ''; toast('已创建提醒'); loadReminders();
+    }
+    async function saveReminder(id, status) {
+      await api(`/api/reminders/${id}`, { method: 'PUT', body: JSON.stringify({
+        due_time: document.getElementById(`rem-due-${id}`).value.trim(), text: document.getElementById(`rem-txt-${id}`).value.trim(),
+        generated_speech: document.getElementById(`rem-sp-${id}`).value.trim(), status,
+      })});
+      toast('提醒已更新'); loadReminders();
+    }
+    async function delReminder(id) { await api(`/api/reminders/${id}`, { method: 'DELETE' }); loadReminders(); }
+
+    async function changePassword() {
+      try {
+        await api('/api/auth/password', { method: 'POST', body: JSON.stringify({ old_password: document.getElementById('pw-old').value, new_password: document.getElementById('pw-new').value }) });
+        toast('密码已更新'); document.getElementById('pw-old').value = ''; document.getElementById('pw-new').value = '';
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function loadSpeakers() {
+      try {
+        const d = await api('/api/speakers');
+        const titleEl = document.getElementById('spk-card-title');
+        if (titleEl && d.model_name) titleEl.textContent = `声纹管理（${d.model_name}）`;
+        const details = d.details || (d.items || []).map(n => ({ name: n, role: 'friend', source: 'manual' }));
+        document.getElementById('spk-list').innerHTML = details.length
+          ? details.map(item => {
+              const n = item.name || '';
+              const safe = esc(n);
+              const srcTag = item.source === 'auto' ? '聊天认识' : '手动录入';
+              const rtag = item.relation_tag ? `<span style="display:inline-block;padding:1px 7px;margin-left:6px;border-radius:999px;font-size:11px;background:#eef2ff;color:#4f46e5;font-weight:500;">${esc(item.relation_tag)}</span>` : '';
+              const relTag = item.relation ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">关系印象：${esc(item.relation)}</div>` : '';
+              return `<div class="list-row" style="align-items:center;gap:8px;">
+                <div style="flex:1;">
+                  <span style="font-weight:500;">${esc(n)}${rtag} <span style="font-size:11px;color:var(--muted);font-weight:400;">(${srcTag})</span></span>
+                  ${relTag}
+                </div>
+                <button class="btn secondary sm" onclick="document.getElementById('spk-name').value='${safe}';document.getElementById('spk-name').focus();toast('已填入「${safe}」，再录/传一段即可叠加融合更准');" title="同名再次录入会自动平均融合">叠加融合</button>
+                <select onchange="setSpeakerRole('${safe}', this.value)" style="width:auto;padding:4px 8px;font-size:12px;" title="权限等级（具体关系标签由 AI 聊天自动分析）">
+                  <option value="owner" ${item.role==='owner'?'selected':''}>权限：核心主人</option>
+                  <option value="family" ${item.role==='family'?'selected':''}>权限：亲密家人</option>
+                  <option value="friend" ${(!item.role||item.role==='friend')?'selected':''}>权限：普通关系</option>
+                </select>
+                <button class="btn danger" onclick="delSpeaker('${safe}')">删除</button>
+              </div>`;
+            }).join('')
+          : '<div style="color:var(--muted);font-size:12px;">暂无已录入声纹（录入前默认所有人均按主人身份对话）</div>';
+      } catch (e) {
+        document.getElementById('spk-list').innerHTML = `<div style="color:var(--muted);font-size:12px;">加载失败：${e.message}</div>`;
+      }
+    }
+    async function setSpeakerRole(name, role) {
+      try {
+        await api(`/api/speakers/${encodeURIComponent(name)}/role`, { method: 'POST', body: JSON.stringify({ role }) });
+        toast(`已将「${name}」设为${role==='owner'?'核心主人':(role==='family'?'家人':'朋友')}`);
+      } catch (e) { toast(e.message, true); loadSpeakers(); }
+    }
+    async function uploadSpeakerAudio(blobOverride = null) {
+      const name = document.getElementById('spk-name').value.trim();
+      if (!name) { toast('请先填写说话人姓名', true); return; }
+      const file = blobOverride || document.getElementById('spk-file').files[0];
+      if (!file) { toast('请先选择音频文件或使用现场录音', true); return; }
+      const fd = new FormData();
+      fd.append('name', name);
+      fd.append('audio', file, blobOverride ? 'record.webm' : file.name);
+      const res = await fetch('/api/speakers/enroll', { method: 'POST', body: fd });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(data.detail || '录入失败', true); return; }
+      toast(`已成功录入「${name}」的声纹`);
+      document.getElementById('spk-file').value = '';
+      loadSpeakers();
+    }
+    async function delSpeaker(name) {
+      if (!confirm(`确认删除声纹「${name}」？`)) return;
+      await api('/api/speakers/' + encodeURIComponent(name), { method: 'DELETE' });
+      toast(`已删除声纹「${name}」`);
+      loadSpeakers();
+    }
+    let _spkRecState = null;
+    function _cleanupSpeakerRecUI() {
+      if (_spkRecState) {
+        if (_spkRecState.timer) clearInterval(_spkRecState.timer);
+        if (_spkRecState.raf) cancelAnimationFrame(_spkRecState.raf);
+        if (_spkRecState.audioCtx) _spkRecState.audioCtx.close().catch(() => {});
+        _spkRecState = null;
+      }
+      const btn = document.getElementById('spk-rec-btn');
+      const panel = document.getElementById('spk-rec-panel');
+      if (btn) { btn.disabled = false; btn.textContent = '🎙️ 开始录音录入'; }
+      if (panel) panel.style.display = 'none';
+    }
+    async function toggleSpeakerRecord() {
+      // 录音中再次点击 = 提前结束并录入
+      if (_spkRecState && _spkRecState.rec && _spkRecState.rec.state === 'recording') {
+        _spkRecState.rec.stop();
+        return;
+      }
+      const name = document.getElementById('spk-name').value.trim();
+      if (!name) { toast('请先填写说话人姓名', true); return; }
+      const durSec = parseInt((document.getElementById('spk-dur') || {}).value || '8', 10) || 8;
+      const btn = document.getElementById('spk-rec-btn');
+      const panel = document.getElementById('spk-rec-panel');
+      const statusEl = document.getElementById('spk-rec-status');
+      const cdEl = document.getElementById('spk-rec-countdown');
+      const barEl = document.getElementById('spk-rec-bar');
+      const lvlEl = document.getElementById('spk-rec-level');
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        toast('当前浏览器不支持麦克风录音，请使用上传文件', true); return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const rec = new MediaRecorder(stream);
+        const chunks = [];
+        const startAt = Date.now();
+        const totalMs = durSec * 1000;
+        let audioCtx = null;
+        let analyser = null;
+        let dataArr = null;
+        try {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+          const src = audioCtx.createMediaStreamSource(stream);
+          analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          dataArr = new Uint8Array(analyser.frequencyBinCount);
+          src.connect(analyser);
+        } catch (_) {}
+        rec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+        rec.onstop = async () => {
+          stream.getTracks().forEach(t => t.stop());
+          const elapsed = Date.now() - startAt;
+          const mime = rec.mimeType || 'audio/webm';
+          _cleanupSpeakerRecUI();
+          if (elapsed < 1500) { toast('录音太短（不足 1.5 秒），请重试', true); return; }
+          await uploadSpeakerAudio(new Blob(chunks, { type: mime }));
+        };
+        panel.style.display = 'block';
+        statusEl.textContent = `● 正在录制「${name}」的声音…`;
+        cdEl.textContent = `剩余 ${durSec.toFixed(1)} 秒`;
+        barEl.style.width = '0%';
+        lvlEl.style.width = '0%';
+        btn.disabled = false;
+        btn.textContent = '⏹ 提前结束并录入';
+        const timer = setInterval(() => {
+          const elapsed = Date.now() - startAt;
+          const pct = Math.min(100, (elapsed / totalMs) * 100);
+          const remain = Math.max(0, (totalMs - elapsed) / 1000);
+          barEl.style.width = pct.toFixed(1) + '%';
+          cdEl.textContent = `剩余 ${remain.toFixed(1)} 秒（${Math.round(pct)}%）`;
+          if (elapsed >= totalMs && rec.state === 'recording') rec.stop();
+        }, 80);
+        const state = { rec, timer, raf: null, audioCtx };
+        _spkRecState = state;
+        if (analyser && dataArr) {
+          const pump = () => {
+            if (!_spkRecState || _spkRecState !== state) return;
+            analyser.getByteTimeDomainData(dataArr);
+            let peak = 0;
+            for (let i = 0; i < dataArr.length; i++) {
+              const v = Math.abs(dataArr[i] - 128) / 128;
+              if (v > peak) peak = v;
+            }
+            lvlEl.style.width = Math.min(100, peak * 180).toFixed(0) + '%';
+            state.raf = requestAnimationFrame(pump);
+          };
+          state.raf = requestAnimationFrame(pump);
+        }
+        rec.start();
+      } catch (e) { _cleanupSpeakerRecUI(); toast('无法访问麦克风：' + e.message, true); }
+    }
+
+    initApp();
+  </script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+# EchoSoul AI · 忽略本地密钥、模型权重、日志与临时文件
+__pycache__/
+*.py[cod]
+*.log
+.env
+.DS_Store
+
+# 敏感配置与历史迁移备份
+logs/
+小蜜本地配置/
+cyber_fortune_server/config.json
+cyber_fortune_server/legacy_backup/
+cyber_fortune_server/models/*.onnx
+cyber_fortune_server/models/speakers*.json
+cyber_fortune_server/models/sherpa-onnx-*/
+
+# 运行时数据
+*.sqlite
+*.db

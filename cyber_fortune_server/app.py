@@ -1,0 +1,3583 @@
+import asyncio
+import base64
+import datetime as dt
+import json
+import os
+import re
+import struct
+import subprocess
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+import websockets
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+import amap_mcp
+import auth
+import mcp_hub
+import db
+import llm_hub
+import local_asr
+import music_player
+import speaker_id
+import tools_extra
+from personas_templates import (
+    LANGUAGE_OPTIONS,
+    LED_MODES,
+    PERSONA_TEMPLATES,
+    SCREEN_STYLES,
+    SPEAKING_STYLES,
+    TONE_PRESETS,
+    VOICE_LIST_3,
+    build_persona_prompt,
+    get_template,
+    get_tone_instructions,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+ZIWEI_SCRIPT = BASE_DIR / "ziwei_calc.mjs"
+STATIC_DIR = BASE_DIR / "static"
+
+FIXED_TTS_MODEL_ID = "doubao-seed-tts-3.0"
+FIXED_TTS_SAMPLE_RATE = 24000
+FIXED_TTS_BIT_RATE = 128000
+MAX_HISTORY_TURNS = 30
+SESSION_DAYS = 7
+
+DIALECT_INSTRUCTION_MAP: Dict[str, str] = {
+    "zh-CN-x-taiwan": "用自然的台湾口音说",
+    "zh-CN-x-henan": "用河南话说",
+    "zh-CN-x-sichuan": "用四川话说",
+    "zh-CN-x-dongbei": "用东北话说",
+    "zh-CN-x-beijing": "用北京话说",
+    "zh-CN-x-tianjin": "用天津话说",
+    "zh-CN-x-shanghai": "用上海话说",
+    "zh-CN-x-shaanxi": "用陕西话说",
+    "zh-CN-x-shandong": "用山东话说",
+    "zh-CN-x-changsha": "用长沙话说",
+    "zh-CN-x-hubei": "用湖北话说",
+    "zh-CN-x-nanjing": "用南京话说",
+    "zh-CN-x-nanchang": "用南昌话说",
+    "zh-CN-x-tangshan": "用唐山话说",
+    "zh-CN-x-kejia": "用客家话说",
+    "zh-CN-x-minnan": "用闽南语说",
+    "yue": "用粤语说",
+}
+
+ACTIVE_WS_CLIENTS: List[WebSocket] = []
+ACTIVE_WS_MACS: Dict[int, str] = {}
+ACTIVE_WS_USERS: Dict[int, int] = {}
+ACTIVE_SPEAKING_FLAGS: Dict[int, Dict[str, Any]] = {}
+REMINDER_LOCK = asyncio.Lock()
+
+
+# ---------- 鉴权依赖 ----------
+
+def get_current_user(request: Request) -> Dict[str, Any]:
+    token = request.cookies.get("echosoul_token") or ""
+    if not token:
+        auth_hdr = request.headers.get("Authorization") or ""
+        if auth_hdr.startswith("Bearer "):
+            token = auth_hdr[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="请先登录")
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT u.id, u.username, u.role, s.expires_at
+                FROM sessions s JOIN users u ON s.user_id = u.id
+                WHERE s.token = %s
+            """, (token,))
+            row = cur.fetchone()
+    if not row or row["expires_at"] < dt.datetime.now():
+        raise HTTPException(status_code=401, detail="登录已过期，请重新登录")
+    return {"id": row["id"], "username": row["username"], "role": row["role"], "token": token}
+
+
+def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可操作")
+    return user
+
+
+# ---------- 回声与打断判断 ----------
+
+def is_self_echo(asr_text: str, spoken_text: str) -> bool:
+    clean = lambda s: re.sub(r"[\s，。！？、～…,.!?;:：；\"'“”‘’()（）]", "", s or "")
+    a, b = clean(asr_text), clean(spoken_text)
+    if not a or not b:
+        return False
+    # 若数字不同（如“调到75” vs “调到65”），必为新的用户指令，绝不误判为回声
+    nums_a = re.findall(r"\d+", a)
+    nums_b = re.findall(r"\d+", b)
+    if nums_a and nums_b and nums_a != nums_b:
+        return False
+    if a in b:
+        return True
+    if len(a) <= 2:
+        return False
+    bigrams_a = {a[i:i + 2] for i in range(len(a) - 1)}
+    bigrams_b = {b[i:i + 2] for i in range(len(b) - 1)}
+    # 已有 WebRTC AEC3 在前端消回声，文本兜底阈值提高到 0.62 避免误杀用户的正常追问
+    if bigrams_a and (len(bigrams_a & bigrams_b) / len(bigrams_a)) >= 0.62:
+        return True
+    return False
+
+
+def record_spoken_text(flag: Optional[Dict[str, Any]], text: str, duration_sec: float = 0.0) -> None:
+    if flag is None or not (text or "").strip():
+        return
+    now = time.monotonic()
+    history = flag.setdefault("recent_spoken", [])
+    history.append({"text": text.strip(), "ts": now})
+    # 只保留最近 40 秒内的播报记录，防止长句播完 + VAD 延迟后回声漏网
+    flag["recent_spoken"] = [h for h in history if now - h["ts"] <= 40.0][-6:]
+    flag["last_spoken_text"] = text.strip()
+    if duration_sec > 0:
+        # 紧贴实际播完时长 + 0.4s 余量（配合 sender 的 0.4s 尾音保护 = 0.8s，不再有 3.3s 发呆感）
+        flag["playback_until"] = max(flag.get("playback_until", 0.0), now + duration_sec + 0.4)
+
+
+def is_recent_self_echo(asr_text: str, flag: Dict[str, Any], window_sec: float = 35.0) -> bool:
+    now = time.monotonic()
+    if flag.get("last_spoken_text") and (
+        flag.get("active")
+        or now <= flag.get("playback_until", 0.0)
+        or (now - flag.get("ended_at", 0.0) <= window_sec)
+    ):
+        if is_self_echo(asr_text, flag["last_spoken_text"]):
+            return True
+    for h in flag.get("recent_spoken", []):
+        if now - h["ts"] <= window_sec and is_self_echo(asr_text, h["text"]):
+            return True
+    return False
+
+
+def is_barge_in_keyword(text: str) -> bool:
+    kws = ("闭嘴", "停下", "停止", "暂停", "别说了", "不要说了", "安静", "等等", "等一下", "退下", "换个话题", "打住",
+           "别放", "停歌", "别唱", "下一首", "换一首", "切歌", "关掉音乐", "关闭", "停")
+    return any(k in text for k in kws)
+
+
+def detect_sleep_intent(text: str) -> bool:
+    t = text.strip()
+    kws = (
+        "闭嘴", "别说了", "不要说话", "别说话", "先不说话", "不说话了", "不说了",
+        "别吵", "不要吵", "安静", "停下", "停止说话", "退下", "歇着", "休息吧",
+        "不聊了", "先走了", "再见", "拜拜", "晚安", "没你事", "不用说了", "关掉", "睡吧",
+    )
+    return any(k in t for k in kws)
+
+
+def parse_device_control_command(text: str, device_mac: str) -> Optional[Dict[str, Any]]:
+    """识别音量/灯光/屏幕风格等语音指令，返回 {updates: {...}, reply: str} 或 None。"""
+    t = (text or "").strip()
+    if not t:
+        return None
+    dev = db_get_device(device_mac)
+    cur_vol = int(dev.get("speaker_volume", 70) or 70)
+    updates: Dict[str, Any] = {}
+    replies: List[str] = []
+
+    # 1. 音量控制
+    m_vol = re.search(r"(?:音量|声音).*?(?:调到|调成|设为|设置为|改成|开到|放到|到|至)\s*(\d{1,3})", t)
+    if not m_vol:
+        m_vol = re.search(r"(?:音量|声音)\s*(\d{1,3})(?!\s*秒|\s*分|\s*点)", t)
+    if m_vol:
+        v = max(0, min(100, int(m_vol.group(1))))
+        updates["speaker_volume"] = v
+        replies.append(f"音量调到 {v} 啦")
+    elif any(k in t for k in ("静音", "别出声", "声音关掉", "关闭声音")):
+        updates["speaker_volume"] = 0
+        replies.append("已经静音啦")
+    elif any(k in t for k in ("声音大一点", "大声点", "大声一点", "音量大一点", "调大声音", "调大音量")):
+        v = min(100, cur_vol + 15)
+        updates["speaker_volume"] = v
+        replies.append(f"声音调大了，现在是 {v}")
+    elif any(k in t for k in ("声音小一点", "小声点", "小声一点", "音量小一点", "调小声音", "调小音量")):
+        v = max(10, cur_vol - 15)
+        updates["speaker_volume"] = v
+        replies.append(f"声音调小了，现在是 {v}")
+
+    # 2. 灯光 / 状态灯控制（支持指定颜色/模式，也支持“换个颜色/换个灯”自动轮换）
+    led_map = [
+        (("关灯", "关闭灯", "把灯关", "灯关掉", "静默关灯"), "off", "静默关灯"),
+        (("暖光", "暖色", "蜡烛灯", "夜灯", "黄灯", "柔和灯"), "warm_candle", "暖光柔和"),
+        (("霓虹", "赛博灯", "蓝紫灯", "青色灯", "炫彩灯"), "cyber_neon", "赛博霓虹"),
+        (("紫灯", "紫色", "紫韵", "金紫"), "mystic_purple", "玄枢紫韵"),
+        (("标准灯", "默认灯", "开灯", "打开灯", "恢复灯光"), "standard", "标准提示"),
+    ]
+    led_cycle = [
+        ("standard", "标准提示"),
+        ("cyber_neon", "赛博霓虹"),
+        ("warm_candle", "暖光柔和"),
+        ("mystic_purple", "玄枢紫韵"),
+    ]
+    if any(k in t for k in ("灯", "光", "颜色", "模式")):
+        matched_led = False
+        for kws, mode, name in led_map:
+            if any(k in t for k in kws):
+                updates["led_mode"] = mode
+                replies.append(f"灯光已换成{name}模式")
+                matched_led = True
+                break
+        if not matched_led and any(k in t for k in ("换", "切", "变", "下一", "别的")):
+            cur_led = dev.get("led_mode") or "standard"
+            idx = next((i for i, (m, _) in enumerate(led_cycle) if m == cur_led), 0)
+            nxt_mode, nxt_name = led_cycle[(idx + 1) % len(led_cycle)]
+            updates["led_mode"] = nxt_mode
+            replies.append(f"灯光已换成{nxt_name}模式")
+
+    # 3. 屏幕风格切换
+    screen_map = [
+        (("太极", "八卦"), "128x64_sh1106_bagua", "太极八卦"),
+        (("招财", "铜钱"), "128x64_sh1106_wealth_coin", "招财铜钱"),
+        (("k线", "K线", "暴富", "股票"), "128x64_sh1106_wealth_chart", "财运K线"),
+        (("爱心", "心动", "比心"), "128x64_sh1106_love_heart", "心动爱心"),
+        (("桃花", "红线", "月老"), "128x64_sh1106_love_peach", "桃花红线"),
+        (("猫耳", "猫猫", "喵"), "128x64_sh1106_neko", "娇羞猫耳"),
+        (("萌宠", "宠物", "拓麻"), "128x64_sh1106_pet", "拓麻歌子萌宠"),
+        (("宇航员", "太空", "星际"), "128x64_sh1106_astro", "宇航员星际"),
+        (("代码雨", "黑客"), "128x64_sh1106_matrix", "赛博代码雨"),
+        (("雷达",), "128x64_sh1106_radar", "战术雷达"),
+        (("云朵", "天气云"), "128x64_sh1106_cloud", "情绪天气云"),
+        (("大眼", "大眼睛"), "128x64_sh1106_big_eyes", "像素追踪大眼"),
+        (("波纹", "律动"), "128x64_sh1106_cyber_wave", "赛博波纹"),
+        (("国风", "冠饰", "道士"), "128x64_sh1106_taoist", "国风冠饰"),
+        (("极简",), "128x64_sh1106_minimal", "极简状态"),
+        (("默认表情", "灵动表情", "可爱脸"), "128x64_sh1106_cute", "灵动表情"),
+    ]
+    if any(k in t for k in ("换", "切", "屏幕", "显示", "表情", "样式", "风格")):
+        for kws, style_id, name in screen_map:
+            if any(k in t for k in kws):
+                updates["screen_style"] = style_id
+                replies.append(f"屏幕已切到{name}")
+                break
+
+    if not updates:
+        return None
+    return {"updates": updates, "reply": "好嘞，" + "，".join(replies) + "。"}
+
+
+async def push_device_control(ws: WebSocket, device_mac: str, updates: Dict[str, Any]) -> None:
+    if not updates:
+        return
+    mac_norm = device_mac.strip().lower()
+    cols = []
+    vals: List[Any] = []
+    for k in ("speaker_volume", "led_mode", "screen_style"):
+        if k in updates:
+            cols.append(f"{k}=%s")
+            vals.append(updates[k])
+    if cols:
+        cols.append("updated_at=%s")
+        vals.append(db.now_str())
+        vals.append(mac_norm)
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"UPDATE devices SET {', '.join(cols)} WHERE mac=%s", tuple(vals))
+    payload = {"type": "control", **updates}
+    try:
+        await ws.send_text(json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+# ---------- 紫微斗数排盘 ----------
+
+def run_ziwei(
+    birth_date: str,
+    birth_hour: int,
+    gender: str = "男",
+    calendar: str = "solar",
+    target_date: Optional[str] = None,
+    target_hour: Optional[int] = None,
+) -> Dict[str, Any]:
+    cal_norm = "lunar" if any(k in str(calendar or "") for k in ("lunar", "农历", "阴历")) else "solar"
+    payload = {
+        "birthDate": birth_date,
+        "birthHour": int(birth_hour),
+        "gender": gender,
+        "calendar": cal_norm,
+        "targetDate": target_date,
+        "targetHour": target_hour,
+    }
+    proc = subprocess.run(
+        ["node", str(ZIWEI_SCRIPT), json.dumps(payload, ensure_ascii=False)],
+        cwd=str(BASE_DIR),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "紫微排盘失败")
+    return json.loads(proc.stdout)
+
+
+def extract_target_datetime(text: str, now: Optional[dt.datetime] = None) -> Tuple[str, int]:
+    now = now or dt.datetime.now()
+    target_date, target_hour = now.date(), now.hour
+    m_date = re.search(r"(\d{4})[-年/](\d{1,2})[-月/](\d{1,2})日?", text)
+    if m_date:
+        try:
+            target_date = dt.date(int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3)))
+        except ValueError:
+            pass
+    elif "大后天" in text:
+        target_date = now.date() + dt.timedelta(days=3)
+    elif "后天" in text:
+        target_date = now.date() + dt.timedelta(days=2)
+    elif "明天" in text or "明日" in text:
+        target_date = now.date() + dt.timedelta(days=1)
+    elif "昨天" in text:
+        target_date = now.date() - dt.timedelta(days=1)
+    else:
+        m_md = re.search(r"(\d{1,2})月(\d{1,2})[日号]", text)
+        if m_md:
+            try:
+                c = dt.date(now.year, int(m_md.group(1)), int(m_md.group(2)))
+                if c < now.date() - dt.timedelta(days=30):
+                    c = dt.date(now.year + 1, int(m_md.group(1)), int(m_md.group(2)))
+                target_date = c
+            except ValueError:
+                pass
+        else:
+            wmap = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+            m_wd = re.search(r"(下周|这周|本周)?(?:星期|周)([一二三四五六日天])", text)
+            if m_wd:
+                prefix, wd = m_wd.group(1) or "", wmap[m_wd.group(2)]
+                days_ahead = wd - now.weekday()
+                if prefix == "下周" or days_ahead < 0:
+                    days_ahead += 7
+                target_date = now.date() + dt.timedelta(days=days_ahead)
+
+    m_hour = re.search(r"(早上|上午|中午|下午|晚上|凌晨)?\s*(\d{1,2})\s*[点时:]", text)
+    if m_hour:
+        period, h = m_hour.group(1) or "", int(m_hour.group(2))
+        if period in ("下午", "晚上") and 1 <= h <= 11:
+            h += 12
+        elif period == "中午" and 1 <= h <= 10:
+            h += 12
+        if 0 <= h <= 23:
+            target_hour = h
+    elif "早上" in text or "早晨" in text:
+        target_hour = 8
+    elif "上午" in text:
+        target_hour = 10
+    elif "中午" in text:
+        target_hour = 12
+    elif "下午" in text:
+        target_hour = 15
+    elif "傍晚" in text:
+        target_hour = 18
+    elif "晚上" in text:
+        target_hour = 20
+    elif "凌晨" in text:
+        target_hour = 2
+    return target_date.strftime("%Y-%m-%d"), target_hour
+
+
+def format_ziwei_context(params: Dict[str, Any], chart: Dict[str, Any]) -> str:
+    b = chart.get("basic", {})
+    name = params.get("nickname") or params.get("real_name") or "缘主"
+    lines = [
+        "【命主档案】",
+        f"称呼：{name}（真实姓名：{params.get('real_name') or '未填'}，性别：{b.get('gender')}）",
+        f"公历：{b.get('solarDate')}，农历：{b.get('lunarDate')}，时辰：{b.get('time')}({b.get('timeRange')})",
+        f"八字：{params.get('bazi_override') or b.get('chineseDate')}",
+        f"出生地：{params.get('birth_place') or '未填'}",
+        f"五行局：{b.get('fiveElementsClass')}，命主：{b.get('soul')}，身主：{b.get('body')}，命宫地支：{b.get('earthlyBranchOfSoulPalace')}，身宫地支：{b.get('earthlyBranchOfBodyPalace')}",
+    ]
+    ev_txt = (params.get("important_events_text") or "").strip()
+    if ev_txt:
+        lines.append("【重要历史事件年份】\n" + ev_txt)
+    lines.append("【本命十二宫】")
+    for p in chart.get("palaces", []):
+        maj = "、".join(p.get("majorStars") or []) or "无主星"
+        body_tag = "[身宫]" if p.get("isBodyPalace") else ""
+        lines.append(f"- {p['name']}宫({p['heavenlyStem']}{p['earthlyBranch']}){body_tag} [{p.get('decadal','')}]：{maj}")
+    t = chart.get("target")
+    if t:
+        lines.append(f"\n【目标推算时间】{t.get('targetDate')} {t.get('targetHour')}:00（农历 {t.get('lunarDate')}）")
+        for key in ("decadal", "yearly", "monthly", "daily", "hourly"):
+            it = t.get(key)
+            if it:
+                lines.append(f"- {it['level']}：{it['heavenlyStem']}{it['earthlyBranch']}（落{it.get('palaceName','')}宫），四化：{'、'.join(it.get('mutagen') or [])}")
+    return "\n".join(lines)
+
+
+# ---------- 数据库业务辅助 ----------
+
+def db_append_message(device_mac: str, role: str, content: str, emotion: str = "", instructions: str = "", user_id: Optional[int] = None) -> None:
+    if not (content or "").strip():
+        return
+    uid = user_id
+    if uid is None and device_mac and device_mac not in ("web", "proactive"):
+        _dev = db_get_device(device_mac)
+        uid = _dev.get("user_id") if _dev else 1
+    uid = uid if uid is not None else 1
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO messages (user_id, device_mac, role, content, emotion, instructions, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (uid, device_mac, role, content.strip(), emotion, instructions, db.now_str()),
+            )
+
+
+def db_recent_messages(limit: int = MAX_HISTORY_TURNS, user_id: Optional[int] = None) -> List[Dict[str, str]]:
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if user_id is not None:
+                cur.execute("SELECT role, content FROM messages WHERE user_id=%s ORDER BY id DESC LIMIT %s", (user_id, limit))
+            else:
+                cur.execute("SELECT role, content FROM messages ORDER BY id DESC LIMIT %s", (limit,))
+            rows = list(cur.fetchall())
+    rows.reverse()
+    return [{"role": r["role"], "content": r["content"]} for r in rows if r["role"] in ("user", "assistant") and (r["content"] or "").strip()]
+
+
+def _text_bigrams(s: str) -> set:
+    c = re.sub(r"[\s，。！？、～…,.!?;:：；\"'“”‘’()（）]", "", s or "")
+    if len(c) < 2:
+        return set(c)
+    return {c[i:i + 2] for i in range(len(c) - 1)}
+
+
+def db_add_memory(fact: str, category: str = "general", user_id: Optional[int] = None) -> None:
+    """自动去重与相似记忆覆盖更新（按 bigram 重合度 >= 0.72 判定重复/更新）。"""
+    fact = (fact or "").strip()
+    if not fact:
+        return
+    new_bg = _text_bigrams(fact)
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if user_id is not None:
+                cur.execute("SELECT id, fact FROM memories WHERE user_id=%s ORDER BY id DESC LIMIT 60", (user_id,))
+            else:
+                cur.execute("SELECT id, fact FROM memories ORDER BY id DESC LIMIT 60")
+            for row in cur.fetchall():
+                old_fact = (row.get("fact") or "").strip()
+                if old_fact == fact:
+                    return
+                old_bg = _text_bigrams(old_fact)
+                if new_bg and old_bg:
+                    inter = len(new_bg & old_bg)
+                    if inter / min(len(new_bg), len(old_bg)) >= 0.72:
+                        # 更新旧记忆内容，避免“喜欢熬夜 / 天天早睡”两条冲突（严格按 user_id 隔离）
+                        if user_id is not None:
+                            cur.execute("UPDATE memories SET fact=%s, category=%s, created_at=%s WHERE id=%s AND user_id=%s", (fact, category, db.now_str(), row["id"], user_id))
+                        else:
+                            cur.execute("UPDATE memories SET fact=%s, category=%s, created_at=%s WHERE id=%s", (fact, category, db.now_str(), row["id"]))
+                        return
+            if user_id is not None:
+                cur.execute(
+                    "INSERT INTO memories (user_id, fact, category, pinned, created_at) VALUES (%s, %s, %s, 0, %s)",
+                    (user_id, fact, category, db.now_str()),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO memories (fact, category, pinned, created_at) VALUES (%s, %s, 0, %s)",
+                    (fact, category, db.now_str()),
+                )
+
+
+def db_memories_context(query: str = "", user_id: Optional[int] = None) -> str:
+    """混合相关性检索：置顶记忆 + 与当前话题最相关的 6 条旧记忆 + 最近 6 条新记忆（轻量零额外内存）。"""
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if user_id is not None:
+                cur.execute("SELECT id, fact, created_at, pinned FROM memories WHERE user_id=%s ORDER BY pinned DESC, id DESC LIMIT 200", (user_id,))
+            else:
+                cur.execute("SELECT id, fact, created_at, pinned FROM memories ORDER BY pinned DESC, id DESC LIMIT 200")
+            rows = list(cur.fetchall())
+    if not rows:
+        return ""
+
+    pinned = [r for r in rows if r.get("pinned")]
+    others = [r for r in rows if not r.get("pinned")]
+    selected_ids = {r["id"] for r in pinned}
+    picked: List[Dict[str, Any]] = list(pinned[:6])
+
+    q_bg = _text_bigrams(query)
+    if q_bg and len(others) > 6:
+        scored = []
+        for r in others:
+            bg = _text_bigrams(r.get("fact") or "")
+            score = len(q_bg & bg) if bg else 0
+            if score > 0:
+                scored.append((score, r))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        for _, r in scored[:6]:
+            if r["id"] not in selected_ids:
+                picked.append(r)
+                selected_ids.add(r["id"])
+
+    for r in others[:6]:
+        if r["id"] not in selected_ids:
+            picked.append(r)
+            selected_ids.add(r["id"])
+
+    lines = ["【长期记忆（你记住的关于用户的事）】"]
+    for r in picked:
+        tag = "[置顶]" if r["pinned"] else ""
+        t = r["created_at"].strftime("%Y-%m-%d %H:%M") if isinstance(r["created_at"], dt.datetime) else str(r["created_at"])
+        lines.append(f"- {tag}[{t}] {r['fact']}")
+    return "\n".join(lines)
+
+
+def db_add_reminder(due_time: str, text: str, repeat_rule: str = "once", user_id: Optional[int] = None) -> int:
+    r_rule = repeat_rule if repeat_rule in ("once", "daily", "weekly", "monthly") else "once"
+    uid = user_id if user_id is not None else 1
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO reminders (user_id, due_time, text, generated_speech, status, repeat_rule, created_at) VALUES (%s, %s, %s, '', 'scheduled', %s, %s)",
+                (uid, due_time.strip(), text.strip(), r_rule, db.now_str()),
+            )
+            return cur.lastrowid
+
+
+def schedule_followup_once(due_dt: dt.datetime, text: str, user_id: Optional[int] = None) -> None:
+    """避免重复安排同类事后关心回访（如咳嗽后次日关心 / 出门后 2 小时问顺利否）。"""
+    uid = user_id if user_id is not None else 1
+    due_str = due_dt.strftime("%Y-%m-%d %H:%M")
+    if not (9 <= due_dt.hour < 22):
+        due_dt = (due_dt + dt.timedelta(days=1)).replace(hour=9, minute=30)
+        due_str = due_dt.strftime("%Y-%m-%d %H:%M")
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM reminders WHERE user_id=%s AND status IN ('scheduled','pending') AND text=%s LIMIT 1",
+                (uid, text,),
+            )
+            if cur.fetchone():
+                return
+            cur.execute(
+                "INSERT INTO reminders (user_id, due_time, text, generated_speech, status, repeat_rule, created_at) VALUES (%s,%s,%s,'','scheduled','once',%s)",
+                (uid, due_str, text, db.now_str()),
+            )
+
+
+def db_get_device(mac: Optional[str] = None) -> Dict[str, Any]:
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if mac:
+                cur.execute("SELECT * FROM devices WHERE mac = %s LIMIT 1", (mac,))
+                row = cur.fetchone()
+                if row:
+                    return row
+            cur.execute("SELECT * FROM devices ORDER BY id ASC LIMIT 1")
+            row = cur.fetchone()
+            return row or {"mac": "ec:d6:1b:d0:04:bc", "duplex_mode": "full", "screen_style": "128x64_sh1106_taoist", "speaker_volume": 70}
+
+
+def db_touch_device(mac: str, fw: str = "") -> Dict[str, Any]:
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM devices WHERE mac = %s", (mac,))
+            row = cur.fetchone()
+            if row:
+                if fw:
+                    cur.execute("UPDATE devices SET last_seen = %s, firmware_version = %s, updated_at = %s WHERE id = %s",
+                                (db.now_str(), fw, db.now_str(), row["id"]))
+                else:
+                    cur.execute("UPDATE devices SET last_seen = %s, updated_at = %s WHERE id = %s",
+                                (db.now_str(), db.now_str(), row["id"]))
+            else:
+                cur.execute(
+                    "INSERT INTO devices (mac, name, firmware_version, last_seen, updated_at) VALUES (%s, %s, %s, %s, %s)",
+                    (mac, f"EchoSoul-{mac[-5:].replace(':','')}", fw or "2.6.0", db.now_str(), db.now_str()),
+                )
+            cur.execute("SELECT * FROM devices WHERE mac = %s", (mac,))
+            return cur.fetchone()
+
+
+# ---------- LLM & 语音合成封装 ----------
+
+async def run_persona_llm(user_message: str, target_date: Optional[str] = None, target_hour: Optional[int] = None, user_id: Optional[int] = None, device_mac: Optional[str] = None) -> Dict[str, Any]:
+    llm_cfg = None
+    if device_mac and device_mac != "web":
+        dev = db_get_device(device_mac)
+        if dev and dev.get("llm_config_id"):
+            with db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM llm_configs WHERE id=%s LIMIT 1", (dev["llm_config_id"],))
+                    llm_cfg = cur.fetchone()
+    if not llm_cfg:
+        llm_cfg = db.get_active_llm(user_id)
+    if not llm_cfg:
+        raise RuntimeError("请先在「模型中心」配置并启用一个模型")
+    persona = db.get_active_persona(user_id)
+    tpl = get_template(persona.get("template_type", "ziwei_master"))
+    params = persona.get("params") or {}
+
+    t_date, t_hour = extract_target_datetime(user_message)
+    if target_date:
+        t_date = target_date
+    if target_hour is not None:
+        t_hour = int(target_hour)
+
+    ziwei_ctx = ""
+    target_summary: Dict[str, Any] = {}
+    if tpl.get("use_ziwei"):
+        try:
+            chart = run_ziwei(
+                params.get("birth_date") or "1995-01-01",
+                int(params.get("birth_hour") or 12),
+                params.get("gender") or "男",
+                params.get("calendar") or "solar",
+                t_date,
+                t_hour,
+            )
+            ziwei_ctx = format_ziwei_context(params, chart)
+            target_summary = chart.get("target") or {}
+        except Exception as exc:
+            print(f"[ZIWEI WARN] {exc}")
+
+    mem_ctx = db_memories_context(query=user_message, user_id=dev_uid if "dev_uid" in locals() else None)
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT due_time, text, status FROM reminders WHERE status IN ('scheduled','pending') ORDER BY due_time ASC LIMIT 10")
+            rem_rows = cur.fetchall()
+    rem_ctx = ""
+    if rem_rows:
+        rem_ctx = "【已安排的定时提醒】\n" + "\n".join(f"- {r['due_time']}：{r['text']}（{r['status']}）" for r in rem_rows)
+
+    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    role_prompt = build_persona_prompt(persona)
+    system_prompt = (
+        f"{role_prompt}\n\n"
+        f"当前现实时间：{now_str}\n"
+        "【行为准则】\n"
+        "1. 日常闲聊自然贴心；若当前人设启用了紫微斗数，仅在问运势/择时/顺不顺/需要注意什么时结合星盘与四化，不要每句话硬扯。\n"
+        "2. 长期记忆：如用户提到值得记住的个人信息、偏好、关系、计划或昨天/过去发生的事，用一句话总结填入 memory_add，否则 null。\n"
+        "3. 定时提醒：如用户要求在某时间提醒他做某事，算出精确 YYYY-MM-DD HH:MM 填入 reminder_add，否则 null。\n"
+        "4. 意图控制：如用户让你闭嘴、安静、停下、退下、再见、拜拜、晚安、休息或不想聊了，将 action 设为 \"sleep\" 并简短干脆应声；否则 \"continue\"。\n"
+        "5. 语音播报友好：简洁自然，不要出现 * # 等 markdown 符号。\n"
+        "6. 本机实际支持的灯光模式只有 5 种：标准提示、赛博霓虹、暖光柔和、玄枢紫韵、静默关灯；不要编造不存在的模式。\n\n"
+        "【输出格式】严格返回 JSON 对象：\n"
+        '{"action":"continue|sleep","emotion":"happy|thinking|surprised|sad|sleepy|angry|neutral","instructions":["1到2条简短中文语气指令"],"reply":"直接给用户听的口语化回复","memory_add":"一句话或null","reminder_add":{"time":"YYYY-MM-DD HH:MM","text":"事项"}或null}\n\n'
+        f"{mem_ctx}\n\n{rem_ctx}\n\n{ziwei_ctx}"
+    )
+
+    messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    messages.extend(db_recent_messages(MAX_HISTORY_TURNS))
+    messages.append({"role": "user", "content": user_message})
+
+    ds = await llm_hub.chat_completion_json(llm_cfg, messages)
+    ds["target_date"] = t_date
+    ds["target_hour"] = t_hour
+    ds["target_summary"] = target_summary
+    ds["persona"] = persona
+    return ds
+
+
+def build_tts_instructions(persona: Dict[str, Any], extra: Optional[List[str]] = None) -> Tuple[List[str], bool]:
+    lang = (persona.get("language_code") or "auto").strip()
+    inst: List[str] = []
+    dialect_boost = False
+    if lang in DIALECT_INSTRUCTION_MAP:
+        inst.append(DIALECT_INSTRUCTION_MAP[lang])
+        dialect_boost = True
+
+    base_list = extra if extra else (
+        [s.strip() for s in re.split(r"[,，；;]", persona.get("instructions") or "") if s.strip()]
+        or get_tone_instructions(persona.get("tone_preset", "natural"))
+    )
+    for item in base_list:
+        if item and item not in inst:
+            inst.append(item)
+    return (inst or ["温柔自然"]), dialect_boost
+
+
+_TTS_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def _get_tts_http_client() -> httpx.AsyncClient:
+    """复用长连接池调用火山 Seed-TTS 3.0，省掉每句 150~400ms 的 TCP/TLS 握手。"""
+    global _TTS_HTTP_CLIENT
+    if _TTS_HTTP_CLIENT is None or _TTS_HTTP_CLIENT.is_closed:
+        _TTS_HTTP_CLIENT = httpx.AsyncClient(
+            timeout=45.0,
+            limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=60.0),
+        )
+    return _TTS_HTTP_CLIENT
+
+
+async def call_volcengine_tts(
+    text: str,
+    persona: Optional[Dict[str, Any]] = None,
+    encoding: str = "mp3",
+    extra_instructions: Optional[List[str]] = None,
+) -> bytes:
+    api_key = (db.get_setting("tts_api_key", "") or "").strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="请先在「模型与接口中心」填写火山引擎 TTS 3.0 API Key")
+    persona = persona or db.get_active_persona()
+    voice_id = (persona.get("voice_id") or "multi_female_xiaohe_taiwan_v3_uranus_bigtts").strip()
+    lang = (persona.get("language_code") or "auto").strip()
+    instructions, dialect_boost = build_tts_instructions(persona, extra_instructions)
+
+    payload = {
+        "text": text,
+        "model_id": FIXED_TTS_MODEL_ID,
+        "language_code": lang,
+        "output_format": {
+            "format": encoding,
+            "sample_rate": 48000 if encoding == "ogg_opus" else FIXED_TTS_SAMPLE_RATE,
+            "bit_rate": FIXED_TTS_BIT_RATE,
+        },
+        "voice_settings": {
+            "speed": float(persona.get("speed") if persona.get("speed") is not None else 1.0),
+            "volume": float(persona.get("volume") if persona.get("volume") is not None else 1.0),
+            "pitch": int(persona.get("pitch") or 0),
+            "fidelity_boost": True,
+            "dialect_boost": dialect_boost,
+            "instructions": instructions,
+        },
+    }
+    headers = {"Content-Type": "application/json", "X-Api-Key": api_key, "X-Request-Id": str(uuid.uuid4())}
+    url = f"https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming"
+    chunks: List[bytes] = []
+    client = _get_tts_http_client()
+    async with client.stream("POST", url, json=payload, headers=headers) as resp:
+        if resp.status_code != 200:
+            err = (await resp.aread()).decode("utf-8", errors="ignore")
+            raise HTTPException(status_code=resp.status_code, detail=f"火山 TTS 3.0 失败：{err}")
+        async for line in resp.aiter_lines():
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if data.get("event") == "audio" and data.get("audio"):
+                chunks.append(base64.b64decode(data["audio"]))
+            elif data.get("event") == "error":
+                raise HTTPException(status_code=500, detail=f"火山 TTS 3.0 错误：{data.get('error', data)}")
+    if not chunks:
+        raise HTTPException(status_code=500, detail="火山 TTS 3.0 未返回音频数据")
+    return b"".join(chunks)
+
+
+# ---------- Ogg/Opus 封包解包 ----------
+
+def _ogg_crc(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc ^= b << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+def _build_ogg_page(body: bytes, serial: int, seq: int, granule: int, header_type: int = 0) -> bytes:
+    lacing = []
+    rem = len(body)
+    while rem >= 255:
+        lacing.append(255)
+        rem -= 255
+    lacing.append(rem)
+    header = struct.pack("<4sBBQIIIB", b"OggS", 0, header_type, granule, serial, seq, 0, len(lacing)) + bytes(lacing)
+    page = header + body
+    return page[:22] + struct.pack("<I", _ogg_crc(page)) + page[26:]
+
+
+def wrap_opus_packets_to_ogg(packets: List[bytes], sample_rate: int = 16000, frame_ms: int = 60) -> bytes:
+    serial = 0x12345678
+    out = bytearray()
+    out.extend(_build_ogg_page(struct.pack("<8sBBHIhB", b"OpusHead", 1, 1, 312, sample_rate, 0, 0), serial, 0, 0, 0x02))
+    out.extend(_build_ogg_page(struct.pack("<8sII", b"OpusTags", 0, 0), serial, 1, 0, 0x00))
+    granule, step = 0, int(48000 * frame_ms / 1000)
+    for i, pkt in enumerate(packets):
+        granule += step
+        out.extend(_build_ogg_page(pkt, serial, i + 2, granule, 0x04 if i == len(packets) - 1 else 0x00))
+    return bytes(out)
+
+
+def extract_opus_packets_from_ogg(ogg_bytes: bytes) -> List[bytes]:
+    packets: List[bytes] = []
+    pos, total, pending = 0, len(ogg_bytes), bytearray()
+    while pos + 27 <= total:
+        if ogg_bytes[pos:pos + 4] != b"OggS":
+            pos += 1
+            continue
+        seg_count = ogg_bytes[pos + 26]
+        if pos + 27 + seg_count > total:
+            break
+        lacing = ogg_bytes[pos + 27:pos + 27 + seg_count]
+        data_pos = pos + 27 + seg_count
+        for seg_len in lacing:
+            pending.extend(ogg_bytes[data_pos:data_pos + seg_len])
+            data_pos += seg_len
+            if seg_len < 255:
+                pkt = bytes(pending)
+                pending.clear()
+                if pkt and not pkt.startswith(b"OpusHead") and not pkt.startswith(b"OpusTags"):
+                    packets.append(pkt)
+        pos = data_pos
+    return packets
+
+
+def opus_packets_to_pcm16k(packets: List[bytes]) -> bytes:
+    if not packets:
+        return b""
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-loglevel", "error", "-i", "pipe:0",
+            # 固件端 INMP441 已有 1.5x 软件增益，服务端不再重复放大，避免把底噪放大 2 倍
+            "-af", "highpass=f=120,lowpass=f=7600",
+            "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000", "pipe:1",
+        ],
+        input=wrap_opus_packets_to_ogg(packets, 16000, 60),
+        capture_output=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg 解码失败：{proc.stderr.decode('utf-8', errors='ignore')}")
+    return proc.stdout
+
+
+def mp3_to_opus_packets_16k(mp3_bytes: bytes, is_music: bool = False) -> List[bytes]:
+    """按官方 xiaozhi-esp32 下行规范输出原生 24kHz 单声道 Opus（语音 40k / 音乐 64k，音质更干净）。"""
+    bitrate = "64k" if is_music else "40k"
+    af = "volume=0.68,alimiter=limit=0.85" if is_music else "highpass=f=80,volume=0.80,alimiter=limit=0.88"
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-loglevel", "error", "-i", "pipe:0",
+            "-af", af,
+            "-c:a", "libopus", "-ar", "24000", "-ac", "1",
+            "-b:a", bitrate, "-frame_duration", "60", "-application", "audio", "-f", "ogg", "pipe:1",
+        ],
+        input=mp3_bytes,
+        capture_output=True,
+        timeout=35,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg 编码失败：{proc.stderr.decode('utf-8', errors='ignore')}")
+    return extract_opus_packets_from_ogg(proc.stdout)
+
+
+try:
+    import numpy as _np
+    from pywebrtc_audio import AudioProcessor as _WebRTCAudioProcessor
+    _HAS_WEBRTC_AEC = True
+except Exception:
+    _np = None
+    _WebRTCAudioProcessor = None
+    _HAS_WEBRTC_AEC = False
+
+
+class WebRTCAecPipeline:
+    """基于 Google WebRTC AEC3 + NS + HPF + AGC 的服务端实时回声消除管线（16kHz 单声道，10ms/帧）。"""
+
+    FRAME_SAMPLES = 160
+    FRAME_BYTES = 320  # 160 * int16
+
+    def __init__(self, stream_delay_ms: int = 160):
+        self.enabled = _HAS_WEBRTC_AEC
+        self._far_buf = bytearray()
+        self._lock = threading.Lock()
+        self._ap = None
+        if self.enabled:
+            self._ap = _WebRTCAudioProcessor(
+                sample_rate=16000,
+                num_channels=1,
+                echo_cancellation=True,
+                noise_suppression=True,
+                high_pass_filter=True,
+                auto_gain_control=True,
+                ns_level=2,
+                stream_delay_ms=stream_delay_ms,
+            )
+
+    def push_far_pcm16k(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes:
+            return
+        with self._lock:
+            self._far_buf.extend(pcm_bytes)
+            # 最多保留 3 秒参考音，防止异常堆积
+            max_bytes = 16000 * 2 * 3
+            if len(self._far_buf) > max_bytes:
+                del self._far_buf[: len(self._far_buf) - max_bytes]
+
+    def clear_far(self) -> None:
+        with self._lock:
+            self._far_buf.clear()
+
+    def report_echo_leak(self) -> None:
+        """自适应回声延迟校准：当偶发回声漏网时，在 120~320ms 区间内微调 AEC3 stream_delay_ms。"""
+        if not self.enabled or self._ap is None:
+            return
+        cur = int(self._ap.stream_delay_ms or 220)
+        nxt = cur + 20 if cur < 300 else 140
+        self._ap.stream_delay_ms = nxt
+        print(f"[AEC AUTO-TUNE] stream_delay_ms {cur} -> {nxt}ms")
+
+    def process_near_pcm16k(self, near_bytes: bytes) -> bytes:
+        if not self.enabled or not near_bytes or self._ap is None:
+            return near_bytes
+        n_frames = len(near_bytes) // self.FRAME_BYTES
+        if n_frames <= 0:
+            return near_bytes
+        out = bytearray(n_frames * self.FRAME_BYTES)
+        zeros = b"\x00" * self.FRAME_BYTES
+        for i in range(n_frames):
+            off = i * self.FRAME_BYTES
+            near_chunk = near_bytes[off : off + self.FRAME_BYTES]
+            with self._lock:
+                if len(self._far_buf) >= self.FRAME_BYTES:
+                    far_chunk = bytes(self._far_buf[: self.FRAME_BYTES])
+                    del self._far_buf[: self.FRAME_BYTES]
+                else:
+                    far_chunk = zeros
+            near_arr = _np.frombuffer(near_chunk, dtype=_np.int16)
+            far_arr = _np.frombuffer(far_chunk, dtype=_np.int16)
+            clean_arr = self._ap.process(near_arr, far_arr)
+            out[off : off + self.FRAME_BYTES] = clean_arr.astype(_np.int16, copy=False).tobytes()
+        return bytes(out)
+
+
+def mp3_to_opus_and_ref_pcm16k(mp3_bytes: bytes, is_music: bool = False) -> tuple:
+    """并行转换：同时产出 24kHz 单声道 Opus 帧 + 16kHz PCM 回声消除参考流，耗时减半。"""
+    from concurrent.futures import ThreadPoolExecutor
+    af = "volume=0.68,alimiter=limit=0.85" if is_music else "highpass=f=80,volume=0.80,alimiter=limit=0.88"
+
+    def _ref():
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-loglevel", "error", "-i", "pipe:0",
+                "-af", af,
+                "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000", "pipe:1",
+            ],
+            input=mp3_bytes,
+            capture_output=True,
+            timeout=35,
+        )
+        return proc.stdout if proc.returncode == 0 else b""
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_opus = pool.submit(mp3_to_opus_packets_16k, mp3_bytes, is_music)
+        f_ref = pool.submit(_ref)
+        return f_opus.result(), f_ref.result()
+
+
+async def send_opus_stream(
+    ws: WebSocket,
+    packets: List[bytes],
+    flag: Optional[Dict[str, Any]] = None,
+    ref_pcm16k: Optional[bytes] = None,
+) -> None:
+    """6 帧（360ms）预缓冲 + 零漂移绝对时钟推流，同时按帧投喂 WebRTC AEC3 参考音。"""
+    prebuffer = 6
+    frame_sec = 0.060
+    ref_step = 16000 * 2 * 60 // 1000  # 1920 bytes / 60ms
+    aec = flag.get("aec") if flag is not None else None
+    start_t = 0.0
+    for idx, pkt in enumerate(packets):
+        if flag is not None and not flag["active"]:
+            break
+        await ws.send_bytes(pkt)
+        if aec is not None and ref_pcm16k:
+            off = idx * ref_step
+            if off < len(ref_pcm16k):
+                aec.push_far_pcm16k(ref_pcm16k[off : off + ref_step])
+        if idx == prebuffer - 1:
+            start_t = time.monotonic()
+        elif idx >= prebuffer:
+            target = start_t + (idx - prebuffer + 1) * frame_sec
+            delay = target - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+
+# ---------- 主动提醒调度器 ----------
+
+def _infer_name_from_wake_words(raw_zh: str) -> str:
+    """从中文唤醒词自动提取机器人名字（例如「小灵小灵,你好小灵,小灵你好」->「小灵」）。"""
+    tokens = [t.strip() for t in re.split(r"[,，;；\n]+", raw_zh or "") if t.strip()]
+    for t in tokens:
+        t = re.sub(r"[\s，。！？、,.!?;:：；]", "", t)
+        # 叠词形式：小灵小灵 -> 小灵
+        if len(t) >= 4 and len(t) % 2 == 0 and t[: len(t) // 2] == t[len(t) // 2 :]:
+            return t[: len(t) // 2]
+        # 问候形式：你好小灵 / 小灵你好 / 嗨小灵 / 嘿小灵
+        cleaned = re.sub(r"^(?:你好|您好|嗨|嘿|哈喽|喂)|(?:你好|您好|在吗|呀|啊)$", "", t).strip()
+        if 1 <= len(cleaned) <= 6 and re.search(r"[\u4e00-\u9fa5A-Za-z]", cleaned):
+            return cleaned
+    return ""
+
+
+def _zh_wake_words_to_pinyin(raw: str) -> str:
+    """把中文（或混合拼音）唤醒词自动转换为 MultiNet 无声调拼音，英文逗号分隔。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return "xiao ling xiao ling,ni hao xiao ling,xiao ling ni hao"
+    try:
+        from pypinyin import lazy_pinyin, Style
+    except Exception:
+        lazy_pinyin = None
+    tokens = [t.strip() for t in re.split(r"[,，;；\n]+", raw) if t.strip()]
+    out: List[str] = []
+    for t in tokens:
+        if re.search(r"[\u4e00-\u9fa5]", t) and lazy_pinyin is not None:
+            py = " ".join(p.lower() for p in lazy_pinyin(t, style=Style.NORMAL) if p.strip())
+            py = re.sub(r"\s+", " ", re.sub(r"[^a-z\s]", "", py)).strip()
+            if py:
+                out.append(py)
+        else:
+            py = re.sub(r"\s+", " ", re.sub(r"[^a-zA-Z\s]", "", t)).strip().lower()
+            if py:
+                out.append(py)
+    return ",".join(out) if out else "xiao ling xiao ling,ni hao xiao ling,xiao ling ni hao"
+
+
+async def generate_smart_wake_greeting(device_mac: str) -> str:
+    """唤醒瞬间尚未验证声纹：结合当前时段 + 可选后台风格引导，由 AI 实时生成自然中性应声。"""
+    try:
+        dev = db_get_device(device_mac)
+        uid = dev.get("user_id") if dev else None
+        llm_cfg = db.get_active_llm(uid)
+        if not llm_cfg:
+            raise RuntimeError("no active llm")
+        now_dt = dt.datetime.now()
+        persona = db.get_active_persona(uid)
+        _wake_ai_name = (persona.get("name") or "小灵").strip() if persona else "小灵"
+        _wake_guide = (db.get_setting("wake_greeting", "") or "").strip()
+        if _wake_guide in ("在呢，请讲", "auto"):
+            _wake_guide = ""
+        _guide_txt = f"\n风格要求：{_wake_guide}" if _wake_guide else ""
+        sys_p = (
+            f"你是「{_wake_ai_name}」。当前时间：{now_dt.strftime('%Y-%m-%d %H:%M')}。"
+            "刚刚有人喊了你的名字，但你还不知道对方是谁。请现场回一句超自然、友善、中性的简短应声（2~8个字）。"
+            "严禁叫老公、老婆或任何具体姓名/昵称，也不要提任何待办或隐私。"
+            + _guide_txt
+        )
+        text = ""
+        async def _collect():
+            nonlocal text
+            async for d in llm_hub.chat_completion_stream(
+                llm_cfg, [{"role": "system", "content": sys_p}, {"role": "user", "content": "（刚被叫醒）"}]
+            ):
+                text += d
+                if len(text) >= 14:
+                    break
+        await asyncio.wait_for(_collect(), timeout=1.8)
+        text = text.strip(" \n\"'“”‘’")
+        if text:
+            return text
+    except Exception as exc:
+        print(f"[WAKE GREET WARN] {exc}")
+    return "欸，在喔～"
+
+
+async def speak_proactive_message(ws: WebSocket, text: str, emotion: str = "happy", inst: Optional[List[str]] = None) -> None:
+    flag = ACTIVE_SPEAKING_FLAGS.get(id(ws))
+    if flag is not None:
+        flag["active"] = True
+        record_spoken_text(flag, text)
+    try:
+        await ws.send_text(json.dumps({"type": "llm", "emotion": emotion, "text": "主动提醒"}))
+        await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
+        await ws.send_text(json.dumps({"type": "tts", "state": "sentence_start", "text": text}))
+        mp3_bytes = await call_volcengine_tts(text, encoding="mp3", extra_instructions=inst or ["轻快自然", "像朋友随口提醒"])
+        packets, ref_pcm = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, mp3_bytes, False)
+        record_spoken_text(flag, text, duration_sec=len(packets) * 0.06)
+        await send_opus_stream(ws, packets, flag, ref_pcm16k=ref_pcm)
+    finally:
+        if flag is not None:
+            flag["active"] = False
+            flag["ended_at"] = time.monotonic()
+        try:
+            await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+        except Exception:
+            pass
+
+
+async def generate_natural_reminder_speech(rem_text: str) -> Dict[str, Any]:
+    """按播报当下的真实时间（出门类自动附带实时天气）实时生成自然提醒语，不扯无关旧聊天。"""
+    try:
+        llm_cfg = db.get_active_llm()
+        persona = db.get_active_persona()
+        role_prompt = build_persona_prompt(persona) if persona else "你是用户贴心自然的好朋友。"
+        params = (persona or {}).get("params") or {}
+        if not llm_cfg:
+            raise RuntimeError("no active llm")
+        now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        live_ctx = f"当前真实时间：{now_str}"
+        if any(k in (rem_text or "") for k in ("出门", "上班", "上学", "逛街", "出发", "跑步", "散步", "运动", "接人", "约会")):
+            w = await tools_extra.fetch_weather_summary("今天天气", default_city=params.get("birth_place") or "洛阳")
+            if w:
+                live_ctx += f"\n当前实时天气：{w}"
+        sys_p = (
+            f"{role_prompt}\n\n"
+            f"{live_ctx}\n"
+            "只针对本次提醒事项本身，结合当前真实时间（若有天气顺带温柔提一句穿衣/出行），"
+            "像老朋友一样随口自然提醒 1 句（不超过 45 字），绝不要提及或脑补无关旧话题。\n"
+            '严格返回 JSON：{"reply":"...","emotion":"happy","instructions":["轻快自然"]}'
+        )
+        res = await llm_hub.chat_completion_json(
+            llm_cfg,
+            [{"role": "system", "content": sys_p}, {"role": "user", "content": f"现在到时间了，请提醒用户：{rem_text}"}],
+        )
+        if (res.get("reply") or "").strip():
+            return res
+    except Exception as exc:
+        print(f"[REMINDER LLM ERROR] {exc}")
+    return {"reply": f"哎，话说你是不是还有件事——{rem_text}，可别忘了哈。", "emotion": "happy", "instructions": ["轻快自然"]}
+
+
+async def reminder_scheduler_loop() -> None:
+    while True:
+        await asyncio.sleep(10)
+        if REMINDER_LOCK.locked():
+            continue
+        async with REMINDER_LOCK:
+            try:
+                now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+                with db.get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT * FROM reminders WHERE status IN ('scheduled','pending') AND due_time <= %s ORDER BY due_time ASC",
+                            (now_str,),
+                        )
+                        due_items = cur.fetchall()
+
+                for r in due_items:
+                    r_uid = int(r.get("user_id") or 1)
+                    # 严格按 user_id 路由到对应用户的在线设备，绝不跨用户串推提醒
+                    user_ws_list = [w for w in ACTIVE_WS_CLIENTS if ACTIVE_WS_USERS.get(id(w)) == r_uid]
+                    if user_ws_list:
+                        speech = (r.get("generated_speech") or "").strip()
+                        emotion = r.get("emotion") or "happy"
+                        inst_str = r.get("instructions") or "轻快自然"
+                        if not speech:
+                            gen = await generate_natural_reminder_speech(r["text"])
+                            speech = (gen.get("reply") or "").strip() or f"哎，你是不是还有件事——{r['text']}，别忘了哈。"
+                            emotion = gen.get("emotion") or "happy"
+                            inst_str = "、".join(gen.get("instructions") or ["轻快自然"])
+                        inst_list = [s.strip() for s in re.split(r"[,，、；;]", inst_str) if s.strip()]
+                        ws = user_ws_list[-1]
+                        try:
+                            await speak_proactive_message(ws, speech, emotion=emotion, inst=inst_list)
+                            nxt_due = tools_extra.next_due_time(r.get("due_time") or "", r.get("repeat_rule") or "once")
+                            with db.get_conn() as conn:
+                                with conn.cursor() as cur:
+                                    if nxt_due:
+                                        cur.execute("UPDATE reminders SET status='scheduled', due_time=%s, generated_speech='' WHERE id=%s", (nxt_due, r["id"]))
+                                    else:
+                                        cur.execute("UPDATE reminders SET status='spoken' WHERE id=%s", (r["id"],))
+                            # 事后主动关心：出门/面试/考试/看病/约会等提醒播报完后，2 小时后轻问一句是否顺利
+                            r_txt = (r.get("text") or "").strip()
+                            if any(k in r_txt for k in ("出门", "面试", "考试", "看病", "约会", "出发", "体检")):
+                                schedule_followup_once(dt.datetime.now() + dt.timedelta(hours=2), f"关心一下用户：{r_txt} 还顺利不，回来没", user_id=r_uid)
+                            db_append_message("proactive", "assistant", speech, emotion, inst_str, user_id=r_uid)
+                        except Exception as exc:
+                            print(f"[REMINDER PUSH ERROR] {exc}")
+                    elif r.get("status") == "scheduled":
+                        with db.get_conn() as conn:
+                            with conn.cursor() as cur:
+                                cur.execute("UPDATE reminders SET status='pending' WHERE id=%s", (r["id"],))
+                            rc = int(r.get("retry_count") or 0) + 1
+                            with db.get_conn() as conn:
+                                with conn.cursor() as cur:
+                                    cur.execute("UPDATE reminders SET retry_count=%s, status=%s WHERE id=%s",
+                                                (rc, "failed" if rc >= 3 else "pending", r["id"]))
+                    elif r["status"] != "pending":
+                        with db.get_conn() as conn:
+                            with conn.cursor() as cur:
+                                cur.execute("UPDATE reminders SET status='pending' WHERE id=%s", (r["id"],))
+            except Exception as exc:
+                print(f"[SCHEDULER ERROR] {exc}")
+
+
+async def summarize_memories_for_user(user_id: int) -> List[str]:
+    """总结用户近期对话中的有效信息，自动新增或更新长期记忆。"""
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM llm_configs WHERE user_id=%s AND is_active=1 LIMIT 1", (user_id,))
+            llm_cfg = cur.fetchone()
+            if not llm_cfg:
+                cur.execute("SELECT * FROM llm_configs WHERE is_active=1 LIMIT 1")
+                llm_cfg = cur.fetchone()
+            if not llm_cfg or not (llm_cfg.get("api_key") or "").strip():
+                return []
+            cur.execute("SELECT role, content FROM messages WHERE user_id=%s ORDER BY id DESC LIMIT 20", (user_id,))
+            msgs = list(cur.fetchall())
+            if len(msgs) < 2:
+                return []
+            msgs.reverse()
+            cur.execute("SELECT id, fact FROM memories WHERE user_id=%s ORDER BY id DESC LIMIT 30", (user_id,))
+            old_mems = cur.fetchall()
+
+    convo = "\n".join(f"{'用户' if m['role']=='user' else 'AI'}: {m['content']}" for m in msgs)
+    old_txt = "\n".join(f"- [{m['id']}] {m['fact']}" for m in old_mems) or "（暂无）"
+    prompt = (
+        "你是长期记忆整理助手。请根据下面的近期对话，提炼出值得长期记住的用户有效事实（如姓名/偏好/计划/重要人际/习惯/最近经历），"
+        "去掉寒暄和废话。如果有必要新增或修正已有记忆，严格返回 JSON：\n"
+        '{"add":["新记忆1"],"update":[{"id":123,"fact":"修正后的内容"}]}\n'
+        "若没有值得记录的新信息，返回 {\"add\":[],\"update\":[]}。\n\n"
+        f"【已有记忆】\n{old_txt}\n\n【近期对话】\n{convo}"
+    )
+    res = await llm_hub.chat_completion_json(llm_cfg, [{"role": "user", "content": prompt}])
+    added: List[str] = []
+    raw_text = res.get("reply", "")
+    # 兼容 llm_hub 解析结果
+    try:
+        parsed = json.loads(raw_text) if isinstance(raw_text, str) and raw_text.strip().startswith("{") else {}
+    except Exception:
+        parsed = {}
+    new_items = parsed.get("add") or []
+    upd_items = parsed.get("update") or []
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            for f in new_items:
+                fact = str(f).strip()
+                if not fact:
+                    continue
+                cur.execute("SELECT id FROM memories WHERE user_id=%s AND fact=%s LIMIT 1", (user_id, fact))
+                if not cur.fetchone():
+                    cur.execute("INSERT INTO memories (user_id, fact, category, pinned, created_at) VALUES (%s,%s,'auto_summary',0,%s)",
+                                (user_id, fact, db.now_str()))
+                    added.append(fact)
+            for u in upd_items:
+                if isinstance(u, dict) and u.get("id") and u.get("fact"):
+                    cur.execute("UPDATE memories SET fact=%s WHERE id=%s AND user_id=%s",
+                                (str(u["fact"]).strip(), int(u["id"]), user_id))
+    return added
+
+
+async def memory_summarizer_loop() -> None:
+    """后台空闲时每 5 分钟自动总结一次各用户的有效记忆。"""
+    while True:
+        await asyncio.sleep(300)
+        try:
+            with db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id FROM users")
+                    users = cur.fetchall()
+            for u in users:
+                try:
+                    added = await summarize_memories_for_user(u["id"])
+                    if added:
+                        print(f"[MEMORY SUMMARY] user={u['id']} added={added}")
+                except Exception as exc:
+                    print(f"[MEMORY SUMMARY WARN] user={u['id']} {exc}")
+        except Exception:
+            pass
+
+
+async def proactive_idle_chat_loop() -> None:
+    """可后台配置开关、时段、间隔、提示词的主动找人聊天调度器。"""
+    import random
+    last_nudge = time.monotonic()
+    next_gap_sec = 0
+    while True:
+        await asyncio.sleep(30)
+        try:
+            enabled = bool(db.get_setting("proactive_chat_enabled", True))
+            if not enabled:
+                continue
+            start_h = int(db.get_setting("proactive_chat_start_hour", 9))
+            end_h = int(db.get_setting("proactive_chat_end_hour", 22))
+            min_m = max(5, int(db.get_setting("proactive_chat_min_minutes", 45)))
+            max_m = max(min_m, int(db.get_setting("proactive_chat_max_minutes", 90)))
+            custom_prompt = (db.get_setting("proactive_chat_prompt", "") or "").strip()
+
+            if next_gap_sec <= 0:
+                next_gap_sec = random.randint(min_m * 60, max_m * 60)
+
+            now_dt = dt.datetime.now()
+            if start_h <= end_h:
+                in_window = (start_h <= now_dt.hour < end_h)
+            else:
+                in_window = (now_dt.hour >= start_h or now_dt.hour < end_h)
+            if not in_window:
+                continue
+            if time.monotonic() - last_nudge < next_gap_sec:
+                continue
+            if ACTIVE_WS_CLIENTS:
+                continue
+            with db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT created_at FROM messages ORDER BY id DESC LIMIT 1")
+                    last_m = cur.fetchone()
+                    cur.execute("SELECT id FROM reminders WHERE status='pending' LIMIT 1")
+                    has_pending = cur.fetchone() is not None
+            if has_pending:
+                continue
+            if last_m and isinstance(last_m.get("created_at"), dt.datetime):
+                idle_sec = (now_dt - last_m["created_at"]).total_seconds()
+                if idle_sec < min_m * 60:
+                    continue
+            prompt = custom_prompt or "（系统内部触发：很久没聊天了，请你像老朋友一样随口主动找用户搭话一句，比如关心在忙啥、提醒歇会儿喝水或聊个轻松小话题。只说 1 句，不超过 35 字，绝不要生硬。）"
+            ds = await run_persona_llm(prompt)
+            speech = (ds.get("reply") or "").strip()
+            if speech:
+                with db.get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO reminders (due_time, text, generated_speech, emotion, instructions, status, repeat_rule, created_at) VALUES (%s,%s,%s,%s,%s,'pending','once',%s)",
+                            (now_dt.strftime("%Y-%m-%d %H:%M"), "主动问候", speech, ds.get("emotion") or "happy", "、".join(ds.get("instructions") or ["轻快自然"]), db.now_str()),
+                        )
+                print(f"[PROACTIVE CHECK-IN] {speech}")
+            last_nudge = time.monotonic()
+            next_gap_sec = random.randint(min_m * 60, max_m * 60)
+        except Exception as exc:
+            print(f"[PROACTIVE CHECK-IN WARN] {exc}")
+
+
+async def generate_daily_diary_for_date(target_date: Optional[str] = None, user_id: Optional[int] = None) -> Optional[str]:
+    """把当天零散对话浓缩成 1 段温暖的 50 字情景日记，存入 memories(category='diary')。"""
+    day = target_date or dt.date.today().isoformat()
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if user_id is not None:
+                cur.execute(
+                    "SELECT role, content FROM messages WHERE user_id=%s AND DATE(created_at)=%s ORDER BY id ASC LIMIT 60",
+                    (user_id, day),
+                )
+            else:
+                cur.execute(
+                    "SELECT role, content FROM messages WHERE DATE(created_at)=%s ORDER BY id ASC LIMIT 60",
+                    (day,),
+                )
+            rows = cur.fetchall()
+    if len(rows) < 4:
+        return None
+    llm_cfg = db.get_active_llm(user_id)
+    if not llm_cfg:
+        return None
+    convo = "\n".join(f"{'用户' if r['role']=='user' else 'AI'}: {r['content']}" for r in rows)
+    sys_p = (
+        f"请把 {day} 这一天的对话浓缩成 1 段温暖自然的情景日记（40~70 字，保留关键事件、情绪与未完的计划）。"
+        '严格返回 JSON：{"reply":"..."}'
+    )
+    res = await llm_hub.chat_completion_json(llm_cfg, [{"role": "system", "content": sys_p}, {"role": "user", "content": convo[:3000]}])
+    summary = (res.get("reply") or "").strip()
+    if not summary:
+        return None
+    diary_fact = f"{day} 日记：{summary}"
+    db_add_memory(diary_fact, category="diary", user_id=user_id)
+    print(f"[DAILY DIARY] {diary_fact}")
+    return diary_fact
+
+
+async def daily_diary_loop() -> None:
+    last_done_day = ""
+    while True:
+        await asyncio.sleep(300)
+        try:
+            now_dt = dt.datetime.now()
+            today_str = now_dt.date().isoformat()
+            if now_dt.hour == 23 and now_dt.minute >= 30 and last_done_day != today_str:
+                await generate_daily_diary_for_date(today_str)
+                last_done_day = today_str
+        except Exception as exc:
+            print(f"[DAILY DIARY WARN] {exc}")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    # 启动即预热本地 SenseVoiceSmall，消除首次唤醒冷启动延迟
+    if local_asr.is_available():
+        await asyncio.to_thread(local_asr.get_recognizer)
+    t1 = asyncio.create_task(reminder_scheduler_loop())
+    t2 = asyncio.create_task(memory_summarizer_loop())
+    t3 = asyncio.create_task(proactive_idle_chat_loop())
+    t4 = asyncio.create_task(daily_diary_loop())
+    try:
+        yield
+    finally:
+        t1.cancel()
+        t2.cancel()
+        t3.cancel()
+        t4.cancel()
+
+
+app = FastAPI(title="EchoSoul AI · 回响灵", lifespan=lifespan)
+
+
+# ---------- 认证接口 ----------
+
+@app.post("/api/auth/login")
+async def api_login(request: Request, response: Response):
+    ip = request.client.host if request.client else "unknown"
+    ok, wait_s = auth.check_rate_limit(ip)
+    if not ok:
+        raise HTTPException(status_code=429, detail=f"失败次数过多，请 {wait_s} 秒后再试")
+    body = await request.json()
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM users WHERE username = %s", (username,))
+            u = cur.fetchone()
+    if not u or not auth.verify_password(password, u["password_hash"]):
+        auth.record_login_fail(ip)
+        raise HTTPException(status_code=401, detail="账号或密码错误")
+    auth.clear_login_fails(ip)
+    token = auth.generate_token()
+    exp = (dt.datetime.now() + dt.timedelta(days=SESSION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (%s, %s, %s, %s)",
+                        (token, u["id"], exp, db.now_str()))
+    response.set_cookie("echosoul_token", token, httponly=True, samesite="lax", max_age=SESSION_DAYS * 86400)
+    return {"ok": True, "user": {"id": u["id"], "username": u["username"], "role": u["role"]}}
+
+
+@app.post("/api/auth/register")
+async def api_register(request: Request):
+    if not db.get_setting("allow_registration", True):
+        raise HTTPException(status_code=403, detail="管理员已关闭公开注册")
+    body = await request.json()
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+    if len(username) < 3 or len(password) < 6:
+        raise HTTPException(status_code=400, detail="用户名至少 3 位，密码至少 6 位")
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+            if cur.fetchone():
+                raise HTTPException(status_code=409, detail="用户名已存在")
+            cur.execute(
+                "INSERT INTO users (username, password_hash, role, created_at) VALUES (%s, %s, 'user', %s)",
+                (username, auth.hash_password(password), db.now_str()),
+            )
+            uid = cur.lastrowid
+            tpl = get_template("daily_friend")
+            cur.execute("""
+                INSERT INTO personas (user_id, name, template_type, speaking_style, tone_preset, system_prompt, params_json,
+                                      voice_id, language_code, speed, volume, pitch, instructions, is_active, updated_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'auto',1.0,1.0,0,'温柔自然',1,%s)
+            """, (
+                uid, "我的默认伙伴", tpl["type"], tpl["default_style"], tpl["default_tone"],
+                tpl["prompt_base"], json.dumps({f["key"]: f.get("default", "") for f in tpl["fields"]}, ensure_ascii=False),
+                tpl["default_voice"], db.now_str(),
+            ))
+    return {"ok": True}
+
+
+@app.post("/api/auth/logout")
+async def api_logout(request: Request, response: Response):
+    token = request.cookies.get("echosoul_token") or ""
+    if token:
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM sessions WHERE token = %s", (token,))
+    response.delete_cookie("echosoul_token")
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+async def api_me(user: Dict[str, Any] = Depends(get_current_user)):
+    return {"ok": True, "user": {"id": user["id"], "username": user["username"], "role": user["role"]}}
+
+
+@app.post("/api/auth/password")
+async def api_change_password(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    old_pw = body.get("old_password") or ""
+    new_pw = body.get("new_password") or ""
+    if len(new_pw) < 6:
+        raise HTTPException(status_code=400, detail="新密码至少 6 位")
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT password_hash FROM users WHERE id = %s", (user["id"],))
+            row = cur.fetchone()
+            if not row or not auth.verify_password(old_pw, row["password_hash"]):
+                raise HTTPException(status_code=400, detail="原密码不正确")
+            cur.execute("UPDATE users SET password_hash = %s WHERE id = %s", (auth.hash_password(new_pw), user["id"]))
+    return {"ok": True}
+
+
+# ---------- 公共元信息与看板 ----------
+
+@app.get("/api/bootstrap")
+async def api_bootstrap(user: Dict[str, Any] = Depends(get_current_user)):
+    return {
+        "ok": True,
+        "user": {"id": user["id"], "username": user["username"], "role": user["role"]},
+        "templates": PERSONA_TEMPLATES,
+        "speaking_styles": SPEAKING_STYLES,
+        "tone_presets": TONE_PRESETS,
+        "voices": VOICE_LIST_3,
+        "languages": LANGUAGE_OPTIONS,
+        "screen_styles": SCREEN_STYLES,
+        "led_modes": LED_MODES,
+    }
+
+
+@app.get("/api/dashboard")
+async def api_dashboard(user: Dict[str, Any] = Depends(get_current_user)):
+    uid = user["id"]
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if user.get("role") == "admin":
+                cur.execute("SELECT * FROM devices ORDER BY id ASC")
+            else:
+                cur.execute("SELECT * FROM devices WHERE user_id=%s ORDER BY id ASC", (uid,))
+            devs = cur.fetchall()
+            cur.execute("SELECT COUNT(*) AS c FROM messages WHERE user_id=%s", (uid,))
+            msg_cnt = cur.fetchone()["c"]
+            cur.execute("SELECT COUNT(*) AS c FROM memories WHERE user_id=%s", (uid,))
+            mem_cnt = cur.fetchone()["c"]
+            cur.execute("SELECT COUNT(*) AS c FROM reminders WHERE user_id=%s AND status IN ('scheduled','pending')", (uid,))
+            rem_cnt = cur.fetchone()["c"]
+            cur.execute("SELECT COUNT(*) AS c FROM personas WHERE user_id=%s", (uid,))
+            per_cnt = cur.fetchone()["c"]
+    out_devs = []
+    online_macs = set(ACTIVE_WS_MACS.values())
+    for d in devs:
+        item = db.serialize_row(d)
+        item.update(db.format_last_seen_info(d.get("last_seen"), force_online=(d.get("mac", "").lower() in online_macs)))
+        out_devs.append(item)
+    llm = db.get_active_llm(uid)
+    persona = db.get_active_persona(uid)
+    return {
+        "ok": True,
+        "devices": out_devs,
+        "active_llm": {"name": llm["name"], "provider": llm["provider"], "model": llm["model"], "thinking_depth": llm["thinking_depth"]} if llm else None,
+        "active_persona": {"id": persona.get("id"), "name": persona.get("name"), "template_type": persona.get("template_type")},
+        "stats": {"messages": msg_cnt, "memories": mem_cnt, "reminders": rem_cnt, "personas": per_cnt},
+    }
+
+
+# ---------- 设备管理 ----------
+
+@app.get("/api/devices")
+async def api_devices(user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if user.get("role") == "admin":
+                cur.execute("SELECT * FROM devices ORDER BY id ASC")
+            else:
+                cur.execute("SELECT * FROM devices WHERE user_id=%s ORDER BY id ASC", (user["id"],))
+            rows = cur.fetchall()
+    out = []
+    online_macs = set(ACTIVE_WS_MACS.values())
+    for r in rows:
+        item = db.serialize_row(r)
+        item.update(db.format_last_seen_info(r.get("last_seen"), force_online=(r.get("mac", "").lower() in online_macs)))
+        out.append(item)
+    return {"ok": True, "items": out}
+
+
+import random
+
+
+def get_or_create_binding_code(mac: str) -> str:
+    """为未绑定设备生成或复用 15 分钟有效的 6 位数字绑定码。"""
+    mac = mac.strip().lower()
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT code, expires_at FROM device_bindings WHERE mac=%s", (mac,))
+            row = cur.fetchone()
+            if row and row["expires_at"] > dt.datetime.now():
+                return row["code"]
+            for _ in range(20):
+                code = f"{random.randint(100000, 999999)}"
+                cur.execute("SELECT mac FROM device_bindings WHERE code=%s", (code,))
+                if not cur.fetchone():
+                    exp = (dt.datetime.now() + dt.timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+                    cur.execute("""
+                        INSERT INTO device_bindings (mac, code, expires_at, created_at) VALUES (%s,%s,%s,%s)
+                        ON DUPLICATE KEY UPDATE code=VALUES(code), expires_at=VALUES(expires_at)
+                    """, (mac, code, exp, db.now_str()))
+                    return code
+            raise RuntimeError("生成绑定码失败，请重试")
+
+
+@app.post("/api/devices/bind")
+async def api_bind_device(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    code = (body.get("code") or "").strip()
+    name = (body.get("name") or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        raise HTTPException(status_code=400, detail="请输入 6 位数字绑定码")
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM device_bindings WHERE code=%s", (code,))
+            b = cur.fetchone()
+            if not b or b["expires_at"] < dt.datetime.now():
+                raise HTTPException(status_code=404, detail="绑定码无效或已过期")
+            mac = b["mac"]
+            cur.execute("SELECT * FROM devices WHERE mac=%s", (mac,))
+            dev = cur.fetchone()
+            if dev and int(dev.get("is_bound", 0)) == 1:
+                if int(dev.get("user_id", 0)) == int(user["id"]):
+                    raise HTTPException(status_code=409, detail="你已绑定过该设备，无需重复绑定")
+                raise HTTPException(status_code=409, detail="该设备已被其他账号绑定")
+            dev_name = name or f"EchoSoul-{mac[-5:].replace(':','')}"
+            if dev:
+                cur.execute("UPDATE devices SET user_id=%s, is_bound=1, name=%s, updated_at=%s WHERE id=%s",
+                            (user["id"], dev_name, db.now_str(), dev["id"]))
+                dev_id = dev["id"]
+            else:
+                cur.execute("""
+                    INSERT INTO devices (user_id, mac, name, is_bound, duplex_mode, screen_style, led_mode, speaker_volume, last_seen, updated_at)
+                    VALUES (%s,%s,%s,1,'full','128x64_sh1106_cute','standard',70,%s,%s)
+                """, (user["id"], mac, dev_name, db.now_str(), db.now_str()))
+                dev_id = cur.lastrowid
+            cur.execute("DELETE FROM device_bindings WHERE mac=%s", (mac,))
+            return {"ok": True, "id": dev_id, "mac": mac, "name": dev_name}
+
+
+@app.post("/api/devices")
+async def api_create_device(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    mac = (body.get("mac") or "").strip().lower()
+    name = (body.get("name") or f"EchoSoul-{mac[-5:].replace(':','')}").strip()
+    if not mac or len(mac) < 8:
+        raise HTTPException(status_code=400, detail="请输入有效的设备 MAC 地址（如 ec:d6:1b:d0:04:bc）")
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM devices WHERE mac = %s", (mac,))
+            if cur.fetchone():
+                raise HTTPException(status_code=409, detail="该 MAC 设备已被绑定")
+            cur.execute(
+                "INSERT INTO devices (user_id, mac, name, duplex_mode, screen_style, led_mode, speaker_volume, updated_at) VALUES (%s,%s,%s,'full','128x64_sh1106_cute','standard',70,%s)",
+                (user["id"], mac, name, db.now_str()),
+            )
+            return {"ok": True, "id": cur.lastrowid}
+
+
+@app.post("/api/llms/quick-save")
+async def api_llm_quick_save(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    provider = (body.get("provider") or "deepseek").strip().lower()
+    api_key = (body.get("api_key") or "").strip()
+    model = (body.get("model") or "").strip()
+    base_url = (body.get("base_url") or "").strip()
+    depth = body.get("thinking_depth") or "off"
+    temp = float(body.get("temperature") if body.get("temperature") is not None else 0.65)
+    max_tok = int(body.get("max_tokens") or 800)
+    defaults = {
+        "deepseek": ("DeepSeek", "https://api.deepseek.com", "deepseek-flash"),
+        "qwen": ("通义千问 Qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
+        "openai": ("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+        "gemini": ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+        "custom": ("自定义兼容", "https://api.example.com/v1", "model-name"),
+    }
+    d_name, d_url, d_model = defaults.get(provider, defaults["custom"])
+    base_url = base_url or d_url
+    model = model or d_model
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE llm_configs SET is_active=0 WHERE user_id=%s", (user["id"],))
+            cur.execute("SELECT id FROM llm_configs WHERE user_id=%s AND provider=%s LIMIT 1", (user["id"], provider))
+            row = cur.fetchone()
+            if row:
+                cur.execute("""
+                    UPDATE llm_configs SET name=%s, base_url=%s, api_key=%s, model=%s,
+                        thinking_depth=%s, temperature=%s, max_tokens=%s, is_active=1, updated_at=%s
+                    WHERE id=%s AND user_id=%s
+                """, (d_name, base_url, api_key, model, depth, temp, max_tok, db.now_str(), row["id"], user["id"]))
+                lid = row["id"]
+            else:
+                cur.execute("""
+                    INSERT INTO llm_configs (user_id, provider, name, base_url, api_key, model, thinking_depth, temperature, max_tokens, is_active, updated_at)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,1,%s)
+                """, (user["id"], provider, d_name, base_url, api_key, model, depth, temp, max_tok, db.now_str()))
+                lid = cur.lastrowid
+    return {"ok": True, "id": lid}
+
+
+@app.post("/api/speakers/enroll")
+async def api_enroll_speaker(request: Request, user: Dict[str, Any] = Depends(require_admin)):
+    """后台上传或浏览器录音录入声纹（支持 wav/mp3/m4a/ogg/webm）。"""
+    import numpy as _np
+    form = await request.form()
+    name = str(form.get("name") or "").strip()
+    audio = form.get("audio")
+    if not name:
+        raise HTTPException(status_code=400, detail="请填写说话人名称")
+    if audio is None or not hasattr(audio, "read"):
+        raise HTTPException(status_code=400, detail="请上传或录制一段 2~5 秒语音")
+    raw = await audio.read()
+    if len(raw) < 1000:
+        raise HTTPException(status_code=400, detail="音频太短，请至少说 2 秒")
+    proc = await asyncio.to_thread(
+        subprocess.run,
+        ["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000", "pipe:1"],
+        input=raw,
+        capture_output=True,
+        timeout=20,
+    )
+    if proc.returncode != 0 or len(proc.stdout) < 16000 * 2:
+        raise HTTPException(status_code=400, detail="音频解码失败或有效时长不足 1 秒，请换一段清晰语音")
+    samples = _np.frombuffer(proc.stdout, dtype=_np.int16).astype(_np.float32) / 32768.0
+    ok = await asyncio.to_thread(speaker_id.enroll_speaker, name, samples)
+    if not ok:
+        raise HTTPException(status_code=400, detail="声纹提取失败，请确保人声清晰且时长 >= 2 秒")
+    return {"ok": True, "name": name, "items": speaker_id.list_speakers()}
+
+
+@app.get("/api/speakers")
+async def api_list_speakers(user: Dict[str, Any] = Depends(get_current_user)):
+    return {
+        "ok": True,
+        "available": speaker_id.is_available(),
+        "model_name": speaker_id.SPEAKER_MODEL_NAME,
+        "items": speaker_id.list_speakers(),
+        "details": speaker_id.list_speakers_detail(),
+    }
+
+
+@app.post("/api/speakers/{name}/role")
+async def api_set_speaker_role(name: str, request: Request, user: Dict[str, Any] = Depends(require_admin)):
+    body = await request.json()
+    role = (body.get("role") or "").strip()
+    note = body.get("note")
+    relation_tag = body.get("relation_tag")
+    relation = body.get("relation")
+    if not speaker_id.set_speaker_role(name, role, note=note, relation_tag=relation_tag, relation=relation):
+        raise HTTPException(status_code=400, detail="角色无效或说话人不存在（支持 owner/family/friend）")
+    return {"ok": True, "name": name, "role": role, "details": speaker_id.list_speakers_detail()}
+
+
+@app.delete("/api/speakers/{name}")
+async def api_delete_speaker(name: str, user: Dict[str, Any] = Depends(require_admin)):
+    return {"ok": speaker_id.delete_speaker(name)}
+
+
+@app.post("/api/memories/diary")
+async def api_generate_diary(user: Dict[str, Any] = Depends(get_current_user)):
+    entry = await generate_daily_diary_for_date(user_id=user["id"])
+    return {"ok": True, "diary": entry or "今天对话还太少，暂时没有生成日记"}
+
+
+@app.post("/api/memories/summarize")
+async def api_summarize_memories(user: Dict[str, Any] = Depends(get_current_user)):
+    added = await summarize_memories_for_user(user["id"])
+    return {"ok": True, "added": added}
+
+
+@app.put("/api/devices/{dev_id}")
+async def api_update_device(dev_id: int, request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if user.get("role") != "admin":
+                cur.execute("SELECT id FROM devices WHERE id=%s AND user_id=%s", (dev_id, user["id"]))
+                if not cur.fetchone():
+                    raise HTTPException(status_code=404, detail="设备不存在或无权操作")
+            raw_llm_id = body.get("llm_config_id")
+            llm_id = int(raw_llm_id) if raw_llm_id not in (None, "", "0", 0) else None
+            if llm_id is not None and user.get("role") != "admin":
+                cur.execute("SELECT id FROM llm_configs WHERE id=%s AND user_id=%s", (llm_id, user["id"]))
+                if not cur.fetchone():
+                    raise HTTPException(status_code=403, detail="无权绑定该模型配置")
+            cur.execute("""
+                UPDATE devices SET name=%s, duplex_mode=%s, screen_style=%s, led_mode=%s, speaker_volume=%s, llm_config_id=%s, updated_at=%s
+                WHERE id=%s
+            """, (
+                body.get("name", "EchoSoul 主机"),
+                "half" if body.get("duplex_mode") == "half" else "full",
+                body.get("screen_style", "128x64_sh1106_cute"),
+                body.get("led_mode", "standard"),
+                int(body.get("speaker_volume", 70)),
+                llm_id,
+                db.now_str(),
+                dev_id,
+            ))
+    return {"ok": True}
+
+
+# ---------- 多模型 LLM 中心 ----------
+
+@app.get("/api/llms")
+async def api_get_llms(user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM llm_configs WHERE user_id=%s ORDER BY id ASC", (user["id"],))
+            rows = [db.serialize_row(r) for r in cur.fetchall()]
+    return {"ok": True, "items": rows}
+
+
+@app.put("/api/llms/{llm_id}")
+async def api_update_llm(llm_id: int, request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE llm_configs SET name=%s, base_url=%s, api_key=%s, model=%s,
+                    thinking_depth=%s, temperature=%s, max_tokens=%s, updated_at=%s
+                WHERE id=%s AND user_id=%s
+            """, (
+                body.get("name", ""),
+                body.get("base_url", ""),
+                body.get("api_key", ""),
+                body.get("model", ""),
+                body.get("thinking_depth", "off"),
+                float(body.get("temperature", 0.65)),
+                int(body.get("max_tokens", 800)),
+                db.now_str(),
+                llm_id,
+                user["id"],
+            ))
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="模型不存在或无权操作")
+    return {"ok": True}
+
+
+@app.post("/api/llms/{llm_id}/activate")
+async def api_activate_llm(llm_id: int, user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM llm_configs WHERE id=%s AND user_id=%s", (llm_id, user["id"]))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="模型不存在或无权操作")
+            cur.execute("UPDATE llm_configs SET is_active = 0 WHERE user_id=%s", (user["id"],))
+            cur.execute("UPDATE llm_configs SET is_active = 1 WHERE id = %s AND user_id=%s", (llm_id, user["id"]))
+    return {"ok": True}
+
+
+@app.post("/api/llms/{llm_id}/test")
+async def api_test_llm(llm_id: int, user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM llm_configs WHERE id = %s AND user_id=%s", (llm_id, user["id"]))
+            cfg = cur.fetchone()
+    if not cfg:
+        raise HTTPException(status_code=404, detail="模型不存在或无权操作")
+    try:
+        reply = await llm_hub.test_llm_connectivity(cfg)
+        return {"ok": True, "reply": reply}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+# ---------- 人设工坊 ----------
+
+@app.get("/api/personas")
+async def api_get_personas(user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM personas WHERE user_id=%s ORDER BY is_active DESC, id ASC", (user["id"],))
+            rows = []
+            for r in cur.fetchall():
+                item = db.serialize_row(r)
+                item["params"] = json.loads(item.pop("params_json") or "{}")
+                rows.append(item)
+    return {"ok": True, "items": rows}
+
+
+@app.post("/api/personas")
+async def api_create_persona(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    tpl = get_template(body.get("template_type", "daily_friend"))
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO personas (user_id, name, template_type, speaking_style, tone_preset, system_prompt, params_json,
+                                      voice_id, language_code, speed, volume, pitch, instructions, is_active, updated_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s)
+            """, (
+                user["id"],
+                body.get("name") or tpl["name"],
+                tpl["type"],
+                body.get("speaking_style") or tpl["default_style"],
+                body.get("tone_preset") or tpl["default_tone"],
+                body.get("system_prompt") or tpl["prompt_base"],
+                json.dumps(body.get("params") or {}, ensure_ascii=False),
+                body.get("voice_id") or tpl["default_voice"],
+                body.get("language_code") or "auto",
+                float(body.get("speed", 1.0)),
+                float(body.get("volume", 1.0)),
+                int(body.get("pitch", 0)),
+                body.get("instructions") or "温柔自然",
+                db.now_str(),
+            ))
+            new_id = cur.lastrowid
+    return {"ok": True, "id": new_id}
+
+
+@app.put("/api/personas/{pid}")
+async def api_update_persona(pid: int, request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE personas SET name=%s, template_type=%s, speaking_style=%s, tone_preset=%s,
+                    system_prompt=%s, params_json=%s, voice_id=%s, language_code=%s,
+                    speed=%s, volume=%s, pitch=%s, instructions=%s, updated_at=%s
+                WHERE id=%s AND user_id=%s
+            """, (
+                body.get("name", ""),
+                body.get("template_type", "daily_friend"),
+                body.get("speaking_style", "casual_friend"),
+                body.get("tone_preset", "natural"),
+                body.get("system_prompt", ""),
+                json.dumps(body.get("params") or {}, ensure_ascii=False),
+                body.get("voice_id", "multi_female_xiaohe_taiwan_v3_uranus_bigtts"),
+                body.get("language_code", "auto"),
+                float(body.get("speed", 1.0)),
+                float(body.get("volume", 1.0)),
+                int(body.get("pitch", 0)),
+                body.get("instructions", "温柔自然"),
+                db.now_str(),
+                pid,
+                user["id"],
+            ))
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="角色不存在或无权操作")
+    return {"ok": True}
+
+
+@app.delete("/api/personas/{pid}")
+async def api_delete_persona(pid: int, user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM personas WHERE id=%s AND user_id=%s", (pid, user["id"]))
+    return {"ok": True}
+
+
+@app.post("/api/personas/{pid}/activate")
+async def api_activate_persona(pid: int, user: Dict[str, Any] = Depends(get_current_user)):
+    synced_style = None
+    synced_led = None
+    uid = user["id"]
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, template_type FROM personas WHERE id=%s AND user_id=%s", (pid, uid))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="角色不存在或无权限")
+            cur.execute("UPDATE personas SET is_active=0 WHERE user_id=%s", (uid,))
+            cur.execute("UPDATE personas SET is_active=1 WHERE id=%s AND user_id=%s", (pid, uid))
+            tpl = get_template(row.get("template_type") or "daily_friend")
+            synced_style = tpl.get("default_screen_style")
+            synced_led = tpl.get("default_led_mode")
+            if synced_style and synced_led:
+                cur.execute(
+                    "UPDATE devices SET screen_style=%s, led_mode=%s, updated_at=%s WHERE user_id=%s",
+                    (synced_style, synced_led, db.now_str(), uid),
+                )
+    return {"ok": True, "synced_screen_style": synced_style, "synced_led_mode": synced_led}
+
+
+# ---------- 系统设置 ----------
+
+@app.get("/api/settings")
+async def api_get_settings(user: Dict[str, Any] = Depends(require_admin)):
+    return {
+        "ok": True,
+        "allow_registration": bool(db.get_setting("allow_registration", False)),
+        "public_ws_url": db.get_setting("public_ws_url", "ws://192.168.1.4:8090/ws"),
+        "tts_api_key": db.get_setting("tts_api_key", ""),
+        "asr_api_key": db.get_setting("asr_api_key", ""),
+        "asr_url": db.get_setting("asr_url", "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime"),
+        "asr_model": db.get_setting("asr_model", "seed-asr-realtime-2.0"),
+        "wake_greeting": db.get_setting("wake_greeting", ""),
+        "wake_words": db.get_setting("wake_words", "xiao ling xiao ling,ni hao xiao ling,xiao ling ni hao"),
+        "wake_words_zh": db.get_setting("wake_words_zh", "小灵小灵,你好小灵,小灵你好"),
+        "proactive_chat_enabled": bool(db.get_setting("proactive_chat_enabled", True)),
+        "proactive_chat_start_hour": int(db.get_setting("proactive_chat_start_hour", 9)),
+        "proactive_chat_end_hour": int(db.get_setting("proactive_chat_end_hour", 22)),
+        "proactive_chat_min_minutes": int(db.get_setting("proactive_chat_min_minutes", 45)),
+        "proactive_chat_max_minutes": int(db.get_setting("proactive_chat_max_minutes", 90)),
+        "proactive_chat_prompt": db.get_setting("proactive_chat_prompt", ""),
+        "amap_mcp_enabled": bool(db.get_setting("amap_mcp_enabled", False)),
+        "amap_api_key": db.get_setting("amap_api_key", ""),
+        "amap_default_city": db.get_setting("amap_default_city", "洛阳"),
+        "amap_home_location": db.get_setting("amap_home_location", ""),
+        "amap_home_address": db.get_setting("amap_home_address", ""),
+    }
+
+
+@app.post("/api/settings")
+async def api_save_settings(request: Request, user: Dict[str, Any] = Depends(require_admin)):
+    body = await request.json()
+    for k in (
+        "allow_registration", "public_ws_url", "tts_api_key", "asr_api_key",
+        "asr_url", "asr_model", "wake_greeting", "wake_words", "wake_words_zh",
+        "proactive_chat_enabled", "proactive_chat_start_hour", "proactive_chat_end_hour",
+        "proactive_chat_min_minutes", "proactive_chat_max_minutes", "proactive_chat_prompt",
+        "amap_mcp_enabled", "amap_api_key", "amap_default_city", "amap_home_location", "amap_home_address",
+    ):
+        if k in body:
+            db.set_setting(k, body[k])
+    if "wake_words_zh" in body or "wake_words" in body:
+        raw_zh = str(body.get("wake_words_zh") if "wake_words_zh" in body else body.get("wake_words") or "").strip()
+        if raw_zh:
+            db.set_setting("wake_words_zh", raw_zh)
+            inferred = _infer_name_from_wake_words(raw_zh)
+            if inferred:
+                with db.get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT id, params_json FROM personas WHERE user_id=%s", (user["id"],))
+                        for _pr in cur.fetchall():
+                            try:
+                                _pobj = json.loads(_pr["params_json"] or "{}") if isinstance(_pr.get("params_json"), str) else (_pr.get("params_json") or {})
+                                if "ai_name" in _pobj:
+                                    _pobj.pop("ai_name", None)
+                                    cur.execute("UPDATE personas SET params_json=%s WHERE id=%s AND user_id=%s", (json.dumps(_pobj, ensure_ascii=False), _pr["id"], user["id"]))
+                            except Exception:
+                                pass
+                        cur.execute("UPDATE personas SET name=%s, updated_at=%s WHERE user_id=%s", (inferred, db.now_str(), user["id"]))
+                print(f"[WAKE SYNC] Auto-synced user={user['id']} personas name -> {inferred}")
+        ww_py = _zh_wake_words_to_pinyin(raw_zh)
+        db.set_setting("wake_words", ww_py)
+        for w in list(ACTIVE_WS_CLIENTS):
+            if ACTIVE_WS_USERS.get(id(w)) != user["id"]:
+                continue
+            try:
+                await w.send_text(json.dumps({"type": "control", "wake_words": ww_py}, ensure_ascii=False))
+            except Exception:
+                pass
+    return {"ok": True, "wake_words_pinyin": db.get_setting("wake_words", ""), "synced_name": _infer_name_from_wake_words(db.get_setting("wake_words_zh", ""))}
+
+
+@app.post("/api/mcp/amap/regeo")
+async def api_amap_regeo(request: Request, user: Dict[str, Any] = Depends(require_admin)):
+    body = await request.json()
+    loc = (body.get("location") or "").strip()
+    key = (body.get("api_key") or db.get_setting("amap_api_key", "") or "").strip()
+    if not key or not loc:
+        raise HTTPException(status_code=400, detail="缺少高德 Key 或经纬度")
+    addr = await amap_mcp.regeocode(key, loc)
+    db.set_setting("amap_home_location", loc)
+    if addr:
+        db.set_setting("amap_home_address", addr)
+    return {"ok": True, "location": loc, "address": addr}
+
+
+def _load_mcp_servers() -> List[Dict[str, Any]]:
+    raw = db.get_setting("mcp_servers", [])
+    return raw if isinstance(raw, list) else []
+
+
+def _save_mcp_servers(items: List[Dict[str, Any]]) -> None:
+    db.set_setting("mcp_servers", items)
+
+
+def _validate_mcp_url(url: str) -> None:
+    """基础 SSRF 防护：默认禁止访问环回/内网/链路本地地址（除非设置 ALLOW_PRIVATE_MCP_URLS=1）。"""
+    import ipaddress
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise HTTPException(status_code=400, detail="URL 必须以 http:// 或 https:// 开头")
+    if os.getenv("ALLOW_PRIVATE_MCP_URLS") == "1":
+        return
+    host = u.hostname.lower()
+    if host in ("localhost", "localhost.localdomain"):
+        raise HTTPException(status_code=400, detail="出于安全考虑，不允许连接本机环回地址")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise HTTPException(status_code=400, detail="出于安全考虑，不允许连接内网或保留地址")
+    except ValueError:
+        pass
+
+
+@app.get("/api/mcp/servers")
+async def api_list_mcp_servers(user: Dict[str, Any] = Depends(require_admin)):
+    items = _load_mcp_servers()
+    # 真正脱敏：不返回明文 auth_header
+    safe = []
+    for it in items:
+        c = dict(it)
+        has_auth = bool(c.pop("auth_header", ""))
+        c["has_auth"] = has_auth
+        safe.append(c)
+    return {"ok": True, "items": safe}
+
+
+@app.post("/api/mcp/servers/test")
+async def api_test_mcp_server(request: Request, user: Dict[str, Any] = Depends(require_admin)):
+    body = await request.json()
+    url = (body.get("url") or "").strip()
+    auth_header = (body.get("auth_header") or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="请填写 MCP 服务 URL")
+    _validate_mcp_url(url)
+    try:
+        tools = await mcp_hub.mcp_list_tools(url, auth_header=auth_header)
+        brief = [{"name": t.get("name", ""), "description": (t.get("description") or "")[:80]} for t in tools if isinstance(t, dict) and t.get("name")]
+        return {"ok": True, "count": len(brief), "tools": brief}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"连接失败：{exc}")
+
+
+@app.post("/api/mcp/servers")
+async def api_add_mcp_server(request: Request, user: Dict[str, Any] = Depends(require_admin)):
+    body = await request.json()
+    name = (body.get("name") or "").strip()
+    url = (body.get("url") or "").strip()
+    auth_header = (body.get("auth_header") or "").strip()
+    enabled = bool(body.get("enabled", True))
+    sid = (body.get("id") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="URL 必须以 http:// 或 https:// 开头")
+    items = _load_mcp_servers()
+    if sid:
+        for it in items:
+            if it.get("id") == sid:
+                if name:
+                    it["name"] = name
+                it["url"] = url
+                if "auth_header" in body:
+                    it["auth_header"] = auth_header
+                it["enabled"] = enabled
+                _save_mcp_servers(items)
+                return {"ok": True, "id": sid, "items": items}
+    # 新增时自动拉一次工具列表
+    tools = []
+    try:
+        raw_tools = await mcp_hub.mcp_list_tools(url, auth_header=auth_header)
+        tools = [{"name": t.get("name", ""), "description": (t.get("description") or "")[:80]} for t in raw_tools if isinstance(t, dict) and t.get("name")]
+    except Exception as exc:
+        print(f"[MCP ADD WARN] {url} -> {exc}")
+    new_id = uuid.uuid4().hex[:8]
+    entry = {
+        "id": new_id,
+        "name": name or "自定义 MCP",
+        "url": url,
+        "auth_header": auth_header,
+        "enabled": enabled,
+        "tools": tools,
+    }
+    items.append(entry)
+    _save_mcp_servers(items)
+    return {"ok": True, "id": new_id, "tools_count": len(tools), "items": items}
+
+
+@app.delete("/api/mcp/servers/{sid}")
+async def api_delete_mcp_server(sid: str, user: Dict[str, Any] = Depends(require_admin)):
+    items = [it for it in _load_mcp_servers() if it.get("id") != sid]
+    _save_mcp_servers(items)
+    return {"ok": True}
+
+
+@app.post("/api/mcp/amap/test")
+async def api_test_amap_mcp(request: Request, user: Dict[str, Any] = Depends(require_admin)):
+    body = await request.json()
+    key = (body.get("api_key") or db.get_setting("amap_api_key", "") or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="请先填入高德 API Key")
+    try:
+        tools = await amap_mcp.list_tools(key)
+        names = [t.get("name") for t in tools if isinstance(t, dict) and t.get("name")]
+        return {"ok": True, "count": len(names), "tools": names}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"高德 MCP 连接失败：{exc}")
+
+
+# ---------- 聊天记录 / 长期记忆 / 定时提醒（全部支持在线编辑） ----------
+
+@app.get("/api/messages")
+async def api_get_messages(q: str = "", user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if q:
+                cur.execute("SELECT * FROM messages WHERE user_id=%s AND content LIKE %s ORDER BY id DESC LIMIT 200", (user["id"], f"%{q}%"))
+            else:
+                cur.execute("SELECT * FROM messages WHERE user_id=%s ORDER BY id DESC LIMIT 200", (user["id"],))
+            rows = [db.serialize_row(r) for r in cur.fetchall()]
+    return {"ok": True, "items": rows}
+
+
+@app.put("/api/messages/{mid}")
+async def api_edit_message(mid: int, request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE messages SET content=%s WHERE id=%s AND user_id=%s", ((body.get("content") or "").strip(), mid, user["id"]))
+    return {"ok": True}
+
+
+@app.delete("/api/messages/{mid}")
+async def api_delete_message(mid: int, user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM messages WHERE id=%s AND user_id=%s", (mid, user["id"]))
+    return {"ok": True}
+
+
+@app.post("/api/chat/clear")
+async def api_chat_clear(user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM messages WHERE user_id=%s", (user["id"],))
+    return {"ok": True}
+
+
+@app.get("/api/memories")
+async def api_get_memories(q: str = "", user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if q:
+                cur.execute("SELECT * FROM memories WHERE user_id=%s AND fact LIKE %s ORDER BY pinned DESC, id DESC", (user["id"], f"%{q}%"))
+            else:
+                cur.execute("SELECT * FROM memories WHERE user_id=%s ORDER BY pinned DESC, id DESC", (user["id"],))
+            rows = [db.serialize_row(r) for r in cur.fetchall()]
+    return {"ok": True, "items": rows}
+
+
+@app.post("/api/memories")
+async def api_add_memory(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    db_add_memory(body.get("fact", ""), body.get("category", "general"), user_id=user["id"])
+    return {"ok": True}
+
+
+@app.put("/api/memories/{mid}")
+async def api_update_memory(mid: int, request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE memories SET fact=%s, pinned=%s WHERE id=%s AND user_id=%s",
+                        ((body.get("fact") or "").strip(), 1 if body.get("pinned") else 0, mid, user["id"]))
+    return {"ok": True}
+
+
+@app.delete("/api/memories/{mid}")
+async def api_delete_memory(mid: int, user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM memories WHERE id=%s AND user_id=%s", (mid, user["id"]))
+    return {"ok": True}
+
+
+@app.get("/api/reminders")
+async def api_get_reminders(user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM reminders WHERE user_id=%s ORDER BY due_time DESC, id DESC", (user["id"],))
+            rows = [db.serialize_row(r) for r in cur.fetchall()]
+    return {"ok": True, "items": rows}
+
+
+@app.post("/api/reminders")
+async def api_add_reminder(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    due_time = (body.get("time") or body.get("due_time") or "").strip()
+    text = (body.get("text") or "").strip()
+    repeat_rule = (body.get("repeat_rule") or "once").strip()
+    if not due_time or not text:
+        raise HTTPException(status_code=400, detail="请填写提醒时间和内容")
+    rid = db_add_reminder(due_time, text, repeat_rule=repeat_rule, user_id=user["id"])
+    return {"ok": True, "id": rid}
+
+
+@app.put("/api/reminders/{rid}")
+async def api_update_reminder(rid: int, request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    repeat_rule = (body.get("repeat_rule") or "once").strip()
+    if repeat_rule not in ("once", "daily", "weekly", "monthly"):
+        repeat_rule = "once"
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE reminders SET due_time=%s, text=%s, generated_speech=%s, status=%s, repeat_rule=%s WHERE id=%s AND user_id=%s
+            """, (
+                (body.get("due_time") or body.get("time") or "").strip(),
+                (body.get("text") or "").strip(),
+                (body.get("generated_speech") or "").strip(),
+                body.get("status", "scheduled"),
+                repeat_rule,
+                rid,
+                user["id"],
+            ))
+    return {"ok": True}
+
+
+@app.delete("/api/reminders/{rid}")
+async def api_delete_reminder(rid: int, user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM reminders WHERE id=%s AND user_id=%s", (rid, user["id"]))
+    return {"ok": True}
+
+
+# ---------- 在线问卜 / 排盘 / TTS 试听 ----------
+
+@app.post("/api/chat")
+async def api_chat(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    msg = (body.get("message") or "").strip()
+    if not msg:
+        raise HTTPException(status_code=400, detail="消息不能为空")
+    try:
+        ds = await run_persona_llm(msg, body.get("target_date"), body.get("target_hour"), user_id=user["id"], device_mac=body.get("device_mac"))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    device_mac = (body.get("device_mac") or "web").strip() or "web"
+    db_append_message(device_mac, "user", msg, user_id=user["id"])
+    db_append_message(device_mac, "assistant", ds["reply"], ds["emotion"], "、".join(ds.get("instructions") or []), user_id=user["id"])
+    if ds.get("memory_add"):
+        db_add_memory(ds["memory_add"], user_id=user["id"])
+    if ds.get("reminder_add"):
+        ra = ds["reminder_add"]
+        db_add_reminder(ra["time"], ra["text"])
+    inst, dialect_boost = build_tts_instructions(ds["persona"], ds.get("instructions"))
+    return {
+        "ok": True,
+        "reply": ds["reply"],
+        "emotion": ds["emotion"],
+        "action": ds.get("action", "continue"),
+        "instructions": inst,
+        "dialect_boost": dialect_boost,
+        "memory_add": ds.get("memory_add"),
+        "reminder_add": ds.get("reminder_add"),
+        "target_date": ds["target_date"],
+        "target_hour": ds["target_hour"],
+        "target_summary": ds["target_summary"],
+    }
+
+
+@app.post("/api/ziwei")
+async def api_ziwei(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    persona = db.get_active_persona()
+    p = persona.get("params") or {}
+    try:
+        chart = run_ziwei(
+            body.get("birth_date") or p.get("birth_date") or "1995-01-01",
+            int(body.get("birth_hour", p.get("birth_hour", 12))),
+            body.get("gender") or p.get("gender", "男"),
+            body.get("calendar") or p.get("calendar", "solar"),
+            body.get("target_date") or dt.date.today().strftime("%Y-%m-%d"),
+            int(body.get("target_hour", dt.datetime.now().hour)),
+        )
+        return {"ok": True, "chart": chart}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/tts/test")
+async def api_tts_test(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    text = (body.get("text") or "哎呀，你别急嘛～EchoSoul 回响灵已就位，今天心情怎么样？").strip()
+    extra_inst = body.get("instructions")
+    if isinstance(extra_inst, str):
+        extra_inst = [s.strip() for s in re.split(r"[,，；;]", extra_inst) if s.strip()]
+    persona = db.get_active_persona()
+    for k in ("voice_id", "language_code", "speed", "volume", "pitch"):
+        if k in body and body[k] is not None:
+            persona[k] = body[k]
+    audio_bytes = await call_volcengine_tts(text, persona=persona, encoding="mp3", extra_instructions=extra_inst)
+    return Response(content=audio_bytes, media_type="audio/mpeg")
+
+
+# ---------- 设备直连接口（无需后台登录） ----------
+
+@app.post("/ota/")
+@app.post("/ota")
+async def ota_endpoint(request: Request):
+    mac = (request.headers.get("Device-Id") or "ec:d6:1b:d0:04:bc").strip().lower()
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM devices WHERE mac=%s", (mac,))
+            dev = cur.fetchone()
+    ws_url = db.get_setting("public_ws_url", f"ws://{request.url.hostname}:8090/ws")
+    now_ms = int(dt.datetime.now().timestamp() * 1000)
+
+    # 未绑定设备返回 6 位验证码，供用户在平台输入绑定
+    if not dev or int(dev.get("is_bound", 0)) == 0:
+        code = get_or_create_binding_code(mac)
+        return JSONResponse({
+            "server_time": {"timestamp": now_ms, "timezone_offset": 480},
+            "activation": {
+                "code": code,
+                "challenge": code,
+                "message": f"请登录 EchoSoul 平台输入验证码 {code} 绑定设备",
+            },
+            "firmware": {"version": "2.6.0", "url": ""},
+        })
+
+    db_touch_device(mac)
+    return JSONResponse({
+        "server_time": {"timestamp": now_ms, "timezone_offset": 480},
+        "websocket": {"url": ws_url, "token": db.get_or_create_device_token(mac), "version": 1},
+        "firmware": {"version": "2.6.0", "url": ""},
+    })
+
+
+@app.post("/ota/activate")
+async def ota_activate(request: Request):
+    """兼容 xiaozhi-esp32 激活轮询：已绑定返回 200，未绑定返回 202 等待用户输码。"""
+    mac = (request.headers.get("Device-Id") or "ec:d6:1b:d0:04:bc").strip().lower()
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT is_bound FROM devices WHERE mac=%s", (mac,))
+            dev = cur.fetchone()
+    if dev and int(dev.get("is_bound", 0)) == 1:
+        return JSONResponse({"ok": True, "activated": True}, status_code=200)
+    return JSONResponse({"ok": False, "activated": False}, status_code=202)
+
+
+@app.get("/api/device/pending")
+async def api_device_pending(request: Request):
+    mac = request.headers.get("Device-Id") or "ec:d6:1b:d0:04:bc"
+    chip_info = (request.headers.get("X-Chip-Info") or "").strip()
+    dev = db_touch_device(mac)
+    if chip_info:
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE devices SET chip_info=%s WHERE mac=%s", (chip_info[:120], mac.strip().lower()))
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, due_time, text, generated_speech FROM reminders WHERE status = 'pending' ORDER BY due_time ASC LIMIT 5")
+            pending = cur.fetchall()
+    return {
+        "ok": True,
+        "pending": pending,
+        "duplex_mode": dev.get("duplex_mode", "full"),
+        "screen_style": dev.get("screen_style", "128x64_sh1106_cute"),
+        "led_mode": dev.get("led_mode", "standard"),
+        "speaker_volume": dev.get("speaker_volume", 70),
+        "wake_words": db.get_setting("wake_words", "xiao ling xiao ling,ni hao xiao ling,xiao ling ni hao"),
+    }
+
+
+async def stream_persona_reply_and_speak(
+    ws: WebSocket,
+    device_mac: str,
+    user_text: str,
+    speaking_flag: Dict[str, Any],
+    user_emotion: str = "",
+    user_event: str = "",
+    speaker_name: Optional[str] = None,
+) -> None:
+    """流式 LLM → 首句切分 → 并行 TTS 预合成 → 24kHz Opus + WebRTC AEC3 边生成边播。"""
+    t0 = time.monotonic()
+    llm_cfg = None
+    dev = db_get_device(device_mac)
+    dev_uid = dev.get("user_id") if dev else None
+    if dev and dev.get("llm_config_id"):
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM llm_configs WHERE id=%s LIMIT 1", (dev["llm_config_id"],))
+                llm_cfg = cur.fetchone()
+    if not llm_cfg:
+        llm_cfg = db.get_active_llm(dev_uid)
+    if not llm_cfg:
+        raise RuntimeError("请先在「模型中心」配置并启用一个模型")
+
+    persona = db.get_active_persona(dev_uid)
+    tpl = get_template(persona.get("template_type", "daily_friend"))
+    params = persona.get("params") or {}
+    ziwei_ctx = ""
+    if tpl.get("use_ziwei") and any(k in user_text for k in ("运势", "算", "卦", "命", "紫微", "八字", "顺不顺", "适合", "择日", "吉凶", "财运", "桃花")):
+        try:
+            t_date, t_hour = extract_target_datetime(user_text)
+            chart = run_ziwei(
+                params.get("birth_date") or "1995-01-01",
+                int(params.get("birth_hour") or 12),
+                params.get("gender") or "男",
+                params.get("calendar") or "solar",
+                t_date,
+                t_hour,
+            )
+            ziwei_ctx = format_ziwei_context(params, chart)
+        except Exception as exc:
+            print(f"[ZIWEI WARN] {exc}")
+
+    _amap_on = bool(db.get_setting("amap_mcp_enabled", False))
+    _amap_key = (db.get_setting("amap_api_key", "") or "").strip()
+    _amap_city = (db.get_setting("amap_default_city", "") or params.get("birth_place") or "洛阳").strip()
+
+    weather_ctx = ""
+    if tools_extra.is_weather_query(user_text):
+        w = ""
+        if _amap_on and _amap_key:
+            w = await amap_mcp.fetch_weather_from_text(_amap_key, user_text, default_city=_amap_city)
+        if not w:
+            w = await tools_extra.fetch_weather_summary(user_text, default_city=_amap_city)
+        if w:
+            weather_ctx = f"\n【实时天气数据】{w}\n请用自然口语直接播报天气并顺带一句贴心穿衣/出行提醒。"
+
+    _amap_home = (db.get_setting("amap_home_location", "") or "").strip()
+    extra_ctx = ""
+    if _amap_on and _amap_key:
+        _amap_res = await amap_mcp.auto_query(_amap_key, user_text, default_city=_amap_city, home_location=_amap_home)
+        if _amap_res:
+            extra_ctx += f"\n【高德地图 MCP 实时结果】{_amap_res}\n请用自然口语简洁播报重点，不要照搬地址括号里冗长的门牌号。"
+    if tools_extra.is_news_query(user_text):
+        nb = await tools_extra.fetch_rss_brief(4)
+        if nb:
+            extra_ctx += f"\n【实时公开 RSS 资讯】{nb}\n请用自然口语简要挑重点播报。"
+    if tools_extra.is_finance_query(user_text):
+        fin = await tools_extra.fetch_finance_summary(user_text)
+        if fin:
+            extra_ctx += f"\n【实时金价/汇率数据】{fin}\n请用自然口语直接播报。"
+    if tools_extra.is_holiday_or_almanac_query(user_text):
+        extra_ctx += f"\n【老黄历与节假日倒计时】{tools_extra.get_holiday_and_almanac_summary()}"
+    if mcp_hub.is_holiday_query(user_text):
+        _hol = await mcp_hub.query_holiday_from_text(user_text)
+        if _hol:
+            extra_ctx += f"\n【实时法定节假日/调休】{_hol}\n请用自然口语直接回答。"
+    if mcp_hub.is_12306_query(user_text):
+        _tr = await mcp_hub.query_12306_from_text(user_text)
+        if _tr:
+            extra_ctx += f"\n【12306 实时余票】{_tr}\n请用自然口语挑重点播报车次、出发时间和余票情况。"
+    _custom_mcps = [s for s in _load_mcp_servers() if s.get("enabled") and s.get("tools")]
+    if _custom_mcps:
+        _m_lines = []
+        for _s in _custom_mcps[:5]:
+            _tnames = "、".join(t.get("name", "") for t in (_s.get("tools") or [])[:8])
+            _m_lines.append(f"- {_s.get('name')}（id={_s.get('id')}）：工具 [{_tnames}]")
+        extra_ctx += (
+            "\n【已挂载的外部 MCP 工具】\n" + "\n".join(_m_lines)
+            + "\n（若当前问题确实需要调用某个外部工具，可在回复末尾附带 <<CALL_MCP|server_id|tool_name|{JSON参数}>>）"
+        )
+    if tools_extra.is_web_search_query(user_text):
+        wb = await tools_extra.fetch_web_search_brief(user_text, 3)
+        if wb:
+            extra_ctx += f"\n【{wb}】\n请结合以上搜索结果用自然口语回答。"
+
+    _is_temp_spk = bool(speaker_name and speaker_name.startswith("temp_"))
+    _is_guest_like = (speaker_name == "guest") or _is_temp_spk
+    _spk_role = "guest" if _is_guest_like else speaker_id.get_speaker_role(speaker_name or "")
+    _temp_rec = speaker_id.get_temp_speaker(speaker_name) if _is_temp_spk else None
+
+    _spk_rel = speaker_id.get_speaker_relation(speaker_name or "") if (speaker_name and not _is_guest_like) else ""
+    _rel_summary, _unknown_rels = speaker_id.get_relationship_graph_summary()
+    _rel_hint = ""
+    if _spk_role == "owner" and _rel_summary:
+        _rel_hint = f"\n【你当前整理的人物关系】\n{_rel_summary}"
+        if _unknown_rels:
+            _rel_hint += (
+                f"\n（小提示：你还不确定「{'、'.join(_unknown_rels[:3])}」和主人的具体关系。"
+                f"聊到轻松自然的时候可以偶尔旁敲侧击问一句，比如是网友、同事、发小、同学、客户还是家人；不要每次都问！）"
+            )
+        _rel_hint += (
+            "\n只要你从聊天里分析出某个人和主人的关系（例如：伴侣/老婆/发小/铁哥们/网友/游戏搭子/大学同学/同事/老板/客户/邻居/室友/表弟/闺蜜等，可自由拟定最贴切的关系词），"
+            "请在回复**最后一行**静默附带：\n<<SET_RELATION|姓名|最贴切的关系标签|简短关系描述|family或friend>>\n"
+            "（其中最后一栏权限大类：只有伴侣/父母/兄弟姐妹等亲密家人填 family，其余网友/同事/同学/发小/客户等一律填 friend）"
+        )
+    elif _spk_role in ("friend", "family"):
+        if _spk_rel:
+            _rel_hint = f"\n【你对 TA 的印象】{speaker_name}：{ _spk_rel }。按这个亲疏关系自然相处。"
+        else:
+            _rel_hint = (
+                f"\n【人物关系待了解】你还不确定「{speaker_name}」和核心主人是什么关系。"
+                f"可以在聊天轻松时自然旁敲侧击问一句（比如「听你们这么熟，是网友、同事还是发小呀？」）。"
+                f"一旦你从聊天中分析出 TA 和主人的关系（如 网友/同事/发小/同学/客户/邻居/游戏搭子 等，自由分析），"
+                f"请在回复**最后一行**静默附带：\n<<SET_RELATION|{speaker_name}|最贴切的关系标签|简短关系描述|friend>>"
+            )
+
+    speaker_hint = ""
+    if _is_guest_like:
+        speaker_hint = "\n【声纹识别提醒】当前说话人还不太熟，请自然友善地接话，不要泄露主人的私密日记与私密记忆。"
+    elif speaker_name and _spk_role in ("friend", "family"):
+        speaker_hint = (
+            f"\n【重要：当前说话人已确认为「{speaker_name}」（关系：{'家人' if _spk_role=='family' else '朋友'}）】"
+            f"你非常确定此刻跟你讲话的就是「{speaker_name}」，直接自然称呼「{speaker_name}」接话！"
+            f"（重要：声纹优先！只要声纹已确认是「{speaker_name}」，若语音识别文字里出现任何与「{speaker_name}」读音相近、同音、近音或叠字误听的字，一律视为语音识别误差，直接叫「{speaker_name}」，绝不要念出误听的错别字，也绝不要吐槽对方“换名字/变身”！）"
+            f"如果对方问「我是谁 / 认得出我吗」，立刻自然叫出「{speaker_name}」。"
+            f"【聊天边界】可以自然闲聊、查天气、放歌、接刚才房间里大家聊的话题；"
+            f"但绝不泄露核心主人的私密日记、个人情感隐私、财务或私人待办，也不要叫对方老公/老婆。"
+            + _rel_hint
+        )
+    elif speaker_name:
+        speaker_hint = (
+            f"\n【重要：当前说话人已确认为「{speaker_name}」（核心主人）】"
+            f"你非常确定此刻跟你讲话的就是「{speaker_name}」（无视上文历史里任何“认不出来/不熟”的旧话；"
+            f"如果前几轮是别人在说话也完全正常，说明换人过来聊了，直接自然称呼「{speaker_name}」接话，不要困惑为什么换人）。"
+            f"（重要：声纹优先！只要声纹已确认是「{speaker_name}」，若语音识别文字里出现任何与「{speaker_name}」读音相近、同音、近音或叠字误听的字，一律视为语音识别误差，直接叫「{speaker_name}」，绝不要念出误听的错别字，也绝不要吐槽对方“换名字/变身”！）"
+            f"如果对方问「我是谁 / 认得出我吗」，立刻自然亲切地直接叫出「{speaker_name}」！"
+            + _rel_hint
+        )
+
+    story_hint = ""
+    if any(k in user_text for k in ("故事", "睡前", "讲一段")):
+        story_hint = "\n【故事模式】讲一个有趣完整的小故事，4~6 句口语化，有开头有反转有结尾。"
+
+    mem_ctx = db_memories_context(query=user_text, user_id=dev_uid)
+    # 短期情绪连续性：记住最近一轮情绪/咳嗽状态，接下来几轮继续自然关心
+    mood_cont_hint = ""
+    prev_mood = speaking_flag.get("last_user_mood") or {}
+    if user_event in ("Cough", "Sneeze", "Cry") or user_emotion in ("SAD", "ANGRY"):
+        speaking_flag["last_user_mood"] = {"emo": user_emotion, "evt": user_event, "ts": time.monotonic()}
+        if user_event in ("Cough", "Sneeze"):
+            schedule_followup_once(dt.datetime.now() + dt.timedelta(hours=12), "昨天听用户咳嗽/打喷嚏了，自然关心一句今天嗓子好点没")
+    elif prev_mood and (time.monotonic() - prev_mood.get("ts", 0) < 600):
+        mood_cont_hint = "\n【短期情绪延续】用户刚才情绪有点波动或身体不适，回复保持温暖体贴。"
+
+    # 声 + 屏 + 灯三位一体情绪联动：按感知到的语气/事件即时同步 OLED 表情与 WS2812 灯光氛围
+    tts_inst = ["温柔自然"]
+    sync_emotion = "happy"
+    sync_led: Optional[str] = None
+    if user_event in ("Cough", "Sneeze"):
+        tts_inst = ["轻柔关切", "语速稍慢"]
+        sync_emotion = "sad"
+        sync_led = "warm_candle"
+    elif user_event == "Cry" or user_emotion == "SAD":
+        tts_inst = ["温柔安抚", "轻声细语"]
+        sync_emotion = "sad"
+        sync_led = "warm_candle"
+    elif user_emotion == "ANGRY":
+        tts_inst = ["沉稳冷静", "温和安抚"]
+        sync_emotion = "thinking"
+        sync_led = "cyber_neon"
+    elif user_event == "Laughter" or user_emotion == "HAPPY":
+        tts_inst = ["轻快带笑", "有感染力"]
+        sync_emotion = "happy"
+    elif any(k in user_text for k in ("爱你", "想你", "喜欢你", "亲亲", "抱抱")):
+        tts_inst = ["温柔亲昵", "带点笑意"]
+        sync_emotion = "loving"
+        sync_led = "warm_candle"
+    elif story_hint:
+        tts_inst = ["绘声绘色", "语调有起伏"]
+        sync_emotion = "happy"
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT due_time, text, status, repeat_rule FROM reminders WHERE status IN ('scheduled','pending') ORDER BY due_time ASC LIMIT 12")
+            rem_rows = cur.fetchall()
+    rem_ctx = ""
+    if rem_rows:
+        rem_lines = [f"- {r['due_time']}（{tools_extra.repeat_rule_zh(r.get('repeat_rule') or 'once')}）：{r['text']}" for r in rem_rows]
+        rem_ctx = "\n【用户已安排的待办/闹钟/定时任务】\n" + "\n".join(rem_lines)
+    else:
+        rem_ctx = "\n【用户已安排的待办/闹钟/定时任务】当前暂无未完成的待办。"
+    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    role_prompt = build_persona_prompt(persona)
+    cue_parts = []
+    if user_event == "Cough":
+        cue_parts.append("刚刚听到用户咳嗽了一声，顺便自然关心一句是不是着凉/多喝热水")
+    elif user_event == "Sneeze":
+        cue_parts.append("刚刚听到用户打喷嚏了，自然关心一句别感冒")
+    elif user_event == "Laughter":
+        cue_parts.append("用户语气里在笑，心情挺好，顺着轻松氛围回应")
+    elif user_event == "Cry":
+        cue_parts.append("听到用户好像很难过/想哭，先温柔安抚陪伴")
+    if user_emotion == "HAPPY":
+        cue_parts.append("用户当前语气开心")
+    elif user_emotion == "SAD":
+        cue_parts.append("用户当前语气低落难过，请多温柔共情")
+    elif user_emotion == "ANGRY":
+        cue_parts.append("用户当前语气有点生气/焦躁，请先冷静安抚")
+    cue_hint = (("\n【语音语气/声音感知】" + "；".join(cue_parts) + "。") if cue_parts else "") + mood_cont_hint
+
+    # 多人房间短期上下文（8 分钟内，保留最近 20 条）：判断是单独聊天还是多人在一起，并保留谁说了什么
+    _now_mono = time.monotonic()
+    _raw_room = speaking_flag.get("room_turns") or []
+    _room_turns = [t for t in _raw_room if _now_mono - t.get("ts", 0.0) < 480.0][-20:]
+    speaking_flag["room_turns"] = _room_turns
+    if _is_temp_spk:
+        _cur_label = f"在场新声音{speaker_name.split('_')[-1]}"
+    elif speaker_name == "guest":
+        _cur_label = "另一位朋友"
+    else:
+        _cur_label = speaker_name or "当前说话人"
+    _seen_spks: List[str] = []
+    for _t in _room_turns:
+        if _t.get("role") == "user":
+            _lbl = _t.get("label") or ""
+            if _lbl and _lbl not in _seen_spks:
+                _seen_spks.append(_lbl)
+    if _cur_label not in _seen_spks:
+        _seen_spks.append(_cur_label)
+    if len(_seen_spks) >= 2:
+        _room_scene_hint = (
+            f"\n【当前场景：多人在一起聊天】最近 5 分钟内在场的有：{'、'.join(_seen_spks)}。"
+            f"此刻说话的是「{_cur_label}」。请结合刚才的房间对话自然接话，清楚谁在跟谁说话、谁说了什么。"
+        )
+    else:
+        _room_scene_hint = f"\n【当前场景：单独聊天】此刻只有「{_cur_label}」一个人在跟你聊。"
+    _room_hist_lines = []
+    for _t in _room_turns[-16:]:
+        if _t.get("role") == "user":
+            _room_hist_lines.append(f"{_t.get('label', '说话人')}：{_t.get('text', '')}")
+        else:
+            _room_hist_lines.append(f"你：{_t.get('text', '')}")
+    _room_ctx_text = ("\n【最近房间对话记录（仅供理解上下文）】\n" + "\n".join(_room_hist_lines)) if _room_hist_lines else ""
+
+    _ai_name = (persona.get("name") or "EchoSoul AI").strip()
+    if _is_guest_like:
+        _ask_name_hint = ""
+        if _temp_rec and _temp_rec.get("count", 0) >= 2 and not _temp_rec.get("asked_name"):
+            _ask_name_hint = (
+                "\n【主动认识新朋友】你已经和这位朋友聊了两三句、感觉挺投缘的，"
+                "可以在回复末尾顺口自然地问一句「对了，聊了半天还不知道怎么称呼你呢？」。"
+            )
+            speaker_id.mark_temp_asked(speaker_name)
+        # 严格隐私隔离（绝不传主人记忆/日记/待办）+ 保留多人房间上下文 + 支持自主记住新朋友声纹
+        sys_prompt = (
+            f"你是「{_ai_name}」，一个聪明友善、说话很自然的语音伙伴。不管跟谁说话，你的名字都统一叫「{_ai_name}」，不要编造别的名字。\n"
+            f"当前现实时间：{now_str}\n"
+            f"【当前对话情景】来和你说话的人（{_cur_label}）你还没正式记住 TA 的名字（可能是在场的朋友或家人）。\n"
+            "1. 绝对不要说「声纹」「声纹识别」「没有识别到」「陌生人」「访客」「主人」这些生硬的词！\n"
+            "2. 像真人一样自然接话：如果房间里刚有别人在聊，顺着刚才的话题接话就好，不要突然失忆；如果对方问「我是谁 / 你认识我吗」，可以自然地说「欸，你听起来不太熟喔，怎么称呼你呀？」。\n"
+            "3. 【自主认识并记住对方（很重要）】：只要对方亲口说了自己的名字/称呼（例如「我叫小王」「叫我阿杰」「我是李四」），"
+            "如果名字是**叠字或容易同音/近音混淆的字**，先自然地向对方确认一句是哪几个字/怎么写，等对方确认后再记；"
+            "名字清晰无歧义（或对方已确认）时，开心地叫出对方名字回应，并在回复**最后一行**静默附带标签（不会念出来）：\n"
+            "   <<ENROLL_SPEAKER|对方的名字>>\n"
+            "   （注意：只有对方明确说出自己的称呼时才附带，绝不要乱填代词/外号/「朋友」「我」「小蜜」！）\n"
+            "4. 绝不主动猜测或泄露核心主人的姓名、昵称、生日、私密记忆或待办（除非对方刚才在房间里自己亲口提起）。\n"
+            "5. 口语简洁自然，1~2 句就好，不要输出 JSON、大括号、*、# 等符号。"
+            + cue_hint
+            + _room_scene_hint
+            + _ask_name_hint
+            + weather_ctx
+            + extra_ctx
+            + story_hint
+            + _room_ctx_text
+        )
+        messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": f"（{_cur_label}）{user_text}"}]
+    elif _spk_role in ("friend", "family"):
+        # 已认识的朋友/家人：知道 TA 是谁、能接房间上下文，但严格屏蔽核心主人的私密记忆/日记/待办
+        sys_prompt = (
+            f"你是「{_ai_name}」，一个聪明友善、分寸感很好的语音伙伴。不管跟谁说话，你的名字都统一叫「{_ai_name}」，不要编造别的名字或自称回响灵/小回。\n"
+            f"当前现实时间：{now_str}\n"
+            "1. 直接用自然口语回复，1~2 句就好，不要输出 JSON、大括号、*、# 等符号。\n"
+            "2. 绝不要说「声纹」「未识别」「访客」「权限」等机械词。\n"
+            "3. 聊日常、天气、资讯、房间话题都很自然开心；如果对方打听核心主人的私密日记、感情隐私或财务待办，自然打个趣避开。\n"
+            + cue_hint
+            + _room_scene_hint
+            + weather_ctx
+            + extra_ctx
+            + story_hint
+            + _room_ctx_text
+            + speaker_hint
+        )
+        messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": f"（{_cur_label}）{user_text}"}]
+    else:
+        sys_prompt = (
+            f"{role_prompt}\n\n"
+            f"当前现实时间：{now_str}\n"
+            "【实时语音回复要求】\n"
+            "1. 直接用自然口语回复，正文绝不要输出 JSON、大括号、*、# 等任何格式符号。\n"
+            "2. 说话像真人朋友一样有呼吸感：自然简短（日常 1~2 句，偶尔可以直接用「真的假的！」「哈哈绝了」短句接话），绝不要每轮结尾问「还有什么我可以帮你的吗」。\n"
+            "3. 本机真实支持的灯光模式只有 5 种：标准提示、赛博霓虹、暖光柔和、玄枢紫韵、静默关灯；不要编造不存在的模式。\n"
+            "4. 【智能理解与主动确认（重要）】：请自己理解用户自然表达的意图，不要死板依赖关键词。\n"
+            "   - 若用户明确要记住/提醒/定闹钟某事，在回复**最后一行**静默附带标签（不会念出来）：\n"
+            "     <<ADD_REMINDER|YYYY-MM-DD HH:MM|简短事件|once或daily或weekly或monthly>>\n"
+            "   - 若用户只是随口提到未来安排但**没明确说要不要提醒**，在口语里自然问一句「要不要我帮你加到待办/定时提醒里？」，并在最后一行静默附带：\n"
+            "     <<ASK_REMINDER|YYYY-MM-DD HH:MM|简短事件>>\n"
+            "   - 若用户表达了值得长期记住的偏好/事实/记账，在最后一行静默附带：\n"
+            "     <<ADD_MEMORY|memo或expense|一句话事实>>\n"
+            "   - 若用户希望调整音量/灯光/屏幕风格，在最后一行静默附带：\n"
+            "     <<CONTROL|speaker_volume或led_mode或screen_style|目标值>>\n"
+            "   - 提醒：所有 <<...>> 标签必须严格放在回复最末尾，用户听不到。\n"
+            + cue_hint
+            + _room_scene_hint
+            + weather_ctx
+            + extra_ctx
+            + story_hint
+            + rem_ctx
+            + (f"\n{mem_ctx}" if mem_ctx else "")
+            + (f"\n{ziwei_ctx}" if ziwei_ctx else "")
+            + (_room_ctx_text if len(_seen_spks) >= 2 else "")
+            + speaker_hint
+        )
+        _is_id_query = any(k in user_text for k in ("我是谁", "知道我是谁", "认得出我", "认识我吗", "我叫什么", "我叫啥", "猜猜我是谁"))
+        if speaker_name and _is_id_query:
+            # 身份直问且已命中声纹：单轮干净上下文直调 LLM，彻底杜绝被历史旧对话带偏
+            messages = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": f"（系统已确认此刻说话人就是「{speaker_name}」）\n{user_text}"},
+            ]
+        else:
+            history = db_recent_messages(MAX_HISTORY_TURNS, user_id=dev_uid)
+            _user_msg = f"（当前说话人：{speaker_name}）\n{user_text}" if speaker_name else user_text
+            messages = [{"role": "system", "content": sys_prompt}, *history, {"role": "user", "content": _user_msg}]
+
+    sent_queue: asyncio.Queue = asyncio.Queue()
+    full_reply_parts: List[str] = []
+    tag_collector: List[str] = []
+    first_sent_ms = 0.0
+    first_audio_ms = 0.0
+    speaking_flag["active"] = True
+    started_tts = False
+
+    async def llm_producer():
+        nonlocal first_sent_ms
+        buf = ""
+        in_tag = False
+        try:
+            async for delta in llm_hub.chat_completion_stream(llm_cfg, messages):
+                if not speaking_flag["active"]:
+                    break
+                buf += delta
+                # 只要检测到 << 开始，后续全部作为静默动作标签收集，绝不念出声
+                if not in_tag and "<<" in buf:
+                    idx = buf.index("<<")
+                    spoken_part = buf[:idx].strip()
+                    if spoken_part:
+                        if first_sent_ms == 0.0:
+                            first_sent_ms = (time.monotonic() - t0) * 1000
+                        full_reply_parts.append(spoken_part)
+                        record_spoken_text(speaking_flag, spoken_part)
+                        await sent_queue.put(spoken_part)
+                    tag_collector.append(buf[idx:])
+                    buf = ""
+                    in_tag = True
+                    continue
+                if in_tag:
+                    tag_collector.append(buf)
+                    buf = ""
+                    continue
+                # 防止 "<" 被拆成两个 token 时先吐出 "<"
+                if buf.endswith("<"):
+                    continue
+                while True:
+                    cut = -1
+                    for i, ch in enumerate(buf):
+                        if ch in "。！？；\n":
+                            cut = i + 1
+                            break
+                        if not full_reply_parts and ch == "，" and i >= 8:
+                            cut = i + 1
+                            break
+                    if cut <= 0:
+                        break
+                    seg = buf[:cut].strip()
+                    buf = buf[cut:]
+                    if seg:
+                        if first_sent_ms == 0.0:
+                            first_sent_ms = (time.monotonic() - t0) * 1000
+                        full_reply_parts.append(seg)
+                        record_spoken_text(speaking_flag, seg)
+                        await sent_queue.put(seg)
+            tail = buf.strip()
+            if tail and not in_tag and speaking_flag["active"]:
+                if first_sent_ms == 0.0:
+                    first_sent_ms = (time.monotonic() - t0) * 1000
+                full_reply_parts.append(tail)
+                record_spoken_text(speaking_flag, tail)
+                await sent_queue.put(tail)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            print(f"[LLM STREAM ERROR] {exc}")
+            if not full_reply_parts:
+                fb = "哎呀，刚刚网络抖了一下，你再说一次吧。"
+                full_reply_parts.append(fb)
+                await sent_queue.put(fb)
+        finally:
+            await sent_queue.put(None)
+
+    producer_task = asyncio.create_task(llm_producer())
+    try:
+        await ws.send_text(json.dumps({"type": "llm", "emotion": "thinking", "text": "思考中"}))
+        while True:
+            seg = await sent_queue.get()
+            if seg is None or not speaking_flag["active"]:
+                break
+            if not started_tts:
+                started_tts = True
+                await ws.send_text(json.dumps({"type": "llm", "emotion": sync_emotion, "text": "回应中"}))
+                if sync_led:
+                    try:
+                        await ws.send_text(json.dumps({"type": "control", "led_mode": sync_led}))
+                    except Exception:
+                        pass
+                await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
+            await ws.send_text(json.dumps({"type": "tts", "state": "sentence_start", "text": seg}))
+            mp3_bytes = await call_volcengine_tts(seg, persona=persona, encoding="mp3", extra_instructions=tts_inst)
+            if not speaking_flag["active"]:
+                break
+            packets, ref_pcm = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, mp3_bytes)
+            if first_audio_ms == 0.0:
+                first_audio_ms = (time.monotonic() - t0) * 1000
+                print(f"[PERF-STREAM] first_sent={first_sent_ms:.0f}ms first_audio={first_audio_ms:.0f}ms")
+            record_spoken_text(speaking_flag, seg, duration_sec=len(packets) * 0.06)
+            await send_opus_stream(ws, packets, speaking_flag, ref_pcm16k=ref_pcm)
+    except (asyncio.CancelledError, RuntimeError):
+        pass
+    except Exception as exc:
+        print(f"[STREAM SPEAK WARN] {exc}")
+    finally:
+        if not producer_task.done():
+            producer_task.cancel()
+        full_text = "".join(full_reply_parts).strip()
+        if full_text:
+            # 写入短期房间多人对话上下文（5 分钟有效），让 AI 始终知道谁在场、谁说了什么
+            _rt = speaking_flag.setdefault("room_turns", [])
+            _ts_now = time.monotonic()
+            _rt.append({"ts": _ts_now, "role": "user", "label": _cur_label, "text": user_text})
+            _rt.append({"ts": _ts_now, "role": "assistant", "label": "AI", "text": full_text})
+            if len(_rt) > 20:
+                speaking_flag["room_turns"] = _rt[-20:]
+            # 仅保存核心主人(owner)或默认主人的对话，避免未识别/朋友回合污染主人长期对话历史
+            if not _is_guest_like and _spk_role == "owner":
+                db_append_message(device_mac, "user", user_text)
+                db_append_message(device_mac, "assistant", full_text, "happy", "流式自然")
+            print(f"[LLM-STREAM] ({(time.monotonic()-t0)*1000:.0f}ms total spk={speaker_name or 'unknown'} role={_spk_role} scene={'multi' if len(_seen_spks)>=2 else 'solo'}) {full_text}")
+        # 解析并静默执行 AI 末尾附带的智能动作标签 <<...>>
+        raw_tags = "".join(tag_collector)
+        for m in re.finditer(r"<<([^<>]+)>>", raw_tags):
+            parts = [p.strip() for p in m.group(1).split("|")]
+            kind = parts[0].upper() if parts else ""
+            try:
+                if kind == "ADD_REMINDER" and len(parts) >= 3:
+                    due_t, r_txt = parts[1], parts[2]
+                    rep = parts[3] if len(parts) >= 4 else "once"
+                    db_add_reminder(due_t, r_txt, rep)
+                    print(f"[AI-ACTION] ADD_REMINDER {due_t} ({rep}) {r_txt}")
+                elif kind == "ASK_REMINDER" and len(parts) >= 3:
+                    speaking_flag["pending_reminder"] = {"due_time": parts[1], "text": parts[2]}
+                    print(f"[AI-ACTION] ASK_REMINDER queued: {speaking_flag['pending_reminder']}")
+                elif kind == "ADD_MEMORY" and len(parts) >= 3:
+                    cat, fact = parts[1], parts[2]
+                    db_add_memory(fact, cat, user_id=dev_uid)
+                    print(f"[AI-ACTION] ADD_MEMORY ({cat}) {fact}")
+                elif kind == "CONTROL" and len(parts) >= 3:
+                    field, val = parts[1], parts[2]
+                    upd = {}
+                    if field == "speaker_volume" and val.isdigit():
+                        upd["speaker_volume"] = max(0, min(100, int(val)))
+                    elif field in ("led_mode", "screen_style"):
+                        upd[field] = val
+                    if upd:
+                        await push_device_control(ws, device_mac, upd)
+                        print(f"[AI-ACTION] CONTROL {upd}")
+                elif kind == "CALL_MCP" and len(parts) >= 4:
+                    m_sid, m_tool = parts[1], parts[2]
+                    m_args_raw = "|".join(parts[3:])
+                    srv = next((s for s in _load_mcp_servers() if s.get("id") == m_sid and s.get("enabled")), None)
+                    if srv:
+                        m_args = json.loads(m_args_raw) if m_args_raw.startswith("{") else {}
+                        m_res = await mcp_hub.mcp_call_tool(srv["url"], m_tool, m_args, auth_header=srv.get("auth_header", ""))
+                        print(f"[AI-ACTION] CALL_MCP {srv.get('name')}.{m_tool} -> {m_res[:160]}")
+                        if m_res:
+                            _rt.append({"ts": time.monotonic(), "role": "assistant", "label": "MCP结果", "text": f"{m_tool} 返回：{m_res[:240]}"})
+                elif kind == "SET_RELATION" and len(parts) >= 3:
+                    # 兼容 4/5 段格式：SET_RELATION|姓名|关系标签|简短关系描述|family或friend
+                    rel_name = parts[1]
+                    if len(parts) >= 5:
+                        rel_tag, rel_desc, rel_role = parts[2], parts[3], parts[4]
+                    elif len(parts) == 4:
+                        if parts[3] in ("friend", "family"):
+                            rel_tag, rel_desc, rel_role = "", parts[2], parts[3]
+                        else:
+                            rel_tag, rel_desc, rel_role = parts[2], parts[3], "friend"
+                    else:
+                        rel_tag, rel_desc, rel_role = "", parts[2], "friend"
+                    # 只有核心主人说话时才允许把对方升级为 family；绝不允许语音升级为 owner
+                    ok_r = speaker_id.update_speaker_relation(
+                        rel_name,
+                        rel_desc,
+                        role=rel_role if rel_role in ("friend", "family") else "friend",
+                        relation_tag=rel_tag or None,
+                        allow_family_upgrade=(_spk_role == "owner"),
+                    )
+                    if ok_r:
+                        print(f"[AI-ACTION] SET_RELATION {rel_name} [{rel_tag or rel_role}] -> {rel_desc}")
+                elif kind == "ENROLL_SPEAKER" and len(parts) >= 2 and _is_guest_like:
+                    new_name = re.sub(r"[\s，。！？、,.!?;:：；\"'“”‘’()（）]", "", parts[1])
+                    _bad_names = {"我", "你", "他", "她", "谁", "小蜜", "小米", "小明", "陌生人", "朋友", "客人", "老公", "老婆", "主人", "宝宝", "亲爱的", "未命名"}
+                    _bad_pat = bool(re.search(r"(新朋友|在场新声音|新声音|另一位|temp|路人|访客|未知|说话人|嘉宾|^\d+$)", new_name, re.I))
+                    if 1 <= len(new_name) <= 8 and new_name not in _bad_names and not _bad_pat:
+                        tk = speaker_name if _is_temp_spk else speaking_flag.get("last_temp_key")
+                        if tk:
+                            ok_e, reason_e = speaker_id.promote_temp_speaker(tk, new_name, role="friend")
+                            if ok_e:
+                                speaking_flag["last_speaker"] = new_name
+                                speaking_flag["last_speaker_ts"] = time.monotonic()
+                                # 同步把房间短期记忆里的 temp_X 标签更新成真名
+                                for _t in speaking_flag.get("room_turns") or []:
+                                    if _t.get("label") == _cur_label:
+                                        _t["label"] = new_name
+                                print(f"[AI-ACTION] ENROLL_SPEAKER auto-learned '{new_name}' from {tk} (role=friend)")
+                            else:
+                                print(f"[AI-ACTION] ENROLL_SPEAKER skipped '{new_name}': {reason_e}")
+            except Exception as exc:
+                print(f"[AI-ACTION WARN] {m.group(0)} -> {exc}")
+        speaking_flag["active"] = False
+        speaking_flag["ended_at"] = time.monotonic()
+        try:
+            await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+        except Exception:
+            pass
+
+
+async def play_music_and_stream(ws: WebSocket, device_mac: str, query: str, speaking_flag: Dict[str, Any]) -> None:
+    """免费点歌/本地曲库流式播放（24kHz Opus + WebRTC AEC3 参考音，随时可打断或切歌）。"""
+    speaking_flag["active"] = True
+    try:
+        await ws.send_text(json.dumps({"type": "llm", "emotion": "happy", "text": "找歌中"}))
+        title, artist, mp3_bytes = await music_player.fetch_song_bytes(query)
+        intro = "好嘞。"
+        record_spoken_text(speaking_flag, intro)
+        await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
+        await ws.send_text(json.dumps({"type": "tts", "state": "sentence_start", "text": f"♪ {title} - {artist}"}))
+        intro_mp3 = await call_volcengine_tts(intro, encoding="mp3", extra_instructions=["轻快简短"])
+        intro_pkts, intro_ref = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, intro_mp3, False)
+        await send_opus_stream(ws, intro_pkts, speaking_flag, ref_pcm16k=intro_ref)
+        if not speaking_flag["active"]:
+            return
+        print(f"[MUSIC] Playing 《{title}》 - {artist} ({len(mp3_bytes)//1024}KB)")
+        song_pkts, song_ref = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, mp3_bytes, True)
+        speaking_flag["playback_until"] = time.monotonic() + len(song_pkts) * 0.06
+        await send_opus_stream(ws, song_pkts, speaking_flag, ref_pcm16k=song_ref)
+        db_append_message(device_mac, "assistant", f"♪ 播放歌曲：《{title}》- {artist}", "happy", "音乐播放")
+    except (asyncio.CancelledError, RuntimeError):
+        pass
+    except Exception as exc:
+        err_msg = f"哎呀，没能放成：{exc}"
+        print(f"[MUSIC ERROR] {exc}")
+        try:
+            err_mp3 = await call_volcengine_tts(err_msg, encoding="mp3")
+            ep, er = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, err_mp3)
+            await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
+            await send_opus_stream(ws, ep, speaking_flag, ref_pcm16k=er)
+        except Exception:
+            pass
+    finally:
+        speaking_flag["active"] = False
+        speaking_flag["ended_at"] = time.monotonic()
+        try:
+            await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+        except Exception:
+            pass
+
+
+async def handle_user_utterance(
+    ws: WebSocket,
+    device_mac: str,
+    user_text: str,
+    speaking_flag: Dict[str, Any],
+    user_emotion: str = "",
+    user_event: str = "",
+    speaker_name: Optional[str] = None,
+) -> None:
+    print(f"[ASR] {user_text}")
+    try:
+        await ws.send_text(json.dumps({"type": "stt", "text": user_text}))
+    except Exception:
+        return
+
+    should_sleep = detect_sleep_intent(user_text)
+    pending_rem = speaking_flag.get("pending_reminder")
+    clean_u = re.sub(r"[\s，。！？、～…,.!?]", "", user_text)
+    if pending_rem and not should_sleep:
+        if any(k in clean_u for k in ("好", "行", "要", "可以", "嗯", "加吧", "定吧", "提醒我", "帮我加", "确认")):
+            db_add_reminder(pending_rem["due_time"], pending_rem["text"], "once")
+            speaking_flag.pop("pending_reminder", None)
+            reply = f"好嘞，已帮你加到定时提醒：{pending_rem['due_time']} {pending_rem['text']}。"
+            emotion, inst = "happy", ["轻快简短"]
+            db_append_message(device_mac, "user", user_text)
+            db_append_message(device_mac, "assistant", reply, emotion, "确认待办")
+            speaking_flag["active"] = True
+            record_spoken_text(speaking_flag, reply)
+            try:
+                await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
+                mp3_b = await call_volcengine_tts(reply, encoding="mp3", extra_instructions=inst)
+                pkts, ref = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, mp3_b, False)
+                record_spoken_text(speaking_flag, reply, duration_sec=len(pkts) * 0.06)
+                await send_opus_stream(ws, pkts, speaking_flag, ref_pcm16k=ref)
+            finally:
+                speaking_flag["active"] = False
+                speaking_flag["ended_at"] = time.monotonic()
+                await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+            return
+        elif any(k in clean_u for k in ("不用", "不要", "算了", "不用了", "不加")):
+            speaking_flag.pop("pending_reminder", None)
+    alarm_cmd = None if should_sleep else tools_extra.parse_alarm_or_timer_command(user_text)
+    memo_cmd = None if (should_sleep or alarm_cmd) else tools_extra.parse_voice_memo(user_text)
+    music_cmd = None if (should_sleep or alarm_cmd or memo_cmd) else music_player.parse_music_command(user_text)
+    ctrl = None if (should_sleep or alarm_cmd or memo_cmd or music_cmd) else parse_device_control_command(user_text, device_mac)
+    if should_sleep:
+        speaking_flag["active"] = False
+        reply, emotion, inst = "好嘞，我先退下歇着啦，有事再喊我。", "sleepy", ["轻柔简短"]
+        db_append_message(device_mac, "user", user_text)
+        db_append_message(device_mac, "assistant", reply, emotion, "轻柔简短")
+    elif alarm_cmd:
+        db_add_reminder(alarm_cmd["due_time"], alarm_cmd["text"], alarm_cmd.get("repeat_rule") or "once")
+        reply, emotion, inst = alarm_cmd["reply"], "happy", ["轻快简短"]
+        db_append_message(device_mac, "user", user_text)
+        db_append_message(device_mac, "assistant", reply, emotion, "定时闹钟")
+        print(f"[ALARM] {alarm_cmd['due_time']} -> {alarm_cmd['text']}")
+    elif memo_cmd:
+        db_add_memory(memo_cmd["fact"], memo_cmd["category"])
+        reply, emotion, inst = memo_cmd["reply"], "happy", ["轻快简短"]
+        db_append_message(device_mac, "user", user_text)
+        db_append_message(device_mac, "assistant", reply, emotion, "语音备忘")
+        print(f"[MEMO] ({memo_cmd['category']}) {memo_cmd['fact']}")
+    elif music_cmd:
+        db_append_message(device_mac, "user", user_text)
+        if music_cmd["action"] == "stop":
+            speaking_flag["active"] = False
+            reply, emotion, inst = "好嘞，音乐已经停啦。", "neutral", ["轻快简短"]
+        else:
+            await play_music_and_stream(ws, device_mac, music_cmd["query"], speaking_flag)
+            return
+    elif ctrl:
+        await push_device_control(ws, device_mac, ctrl["updates"])
+        reply, emotion, inst = ctrl["reply"], "happy", ["轻快简短"]
+        db_append_message(device_mac, "user", user_text)
+        db_append_message(device_mac, "assistant", reply, emotion, "轻快简短")
+        print(f"[CTRL] {ctrl['updates']} reply={reply}")
+    else:
+        await stream_persona_reply_and_speak(ws, device_mac, user_text, speaking_flag, user_emotion=user_emotion, user_event=user_event, speaker_name=speaker_name)
+        return
+
+    speaking_flag["active"] = True
+    record_spoken_text(speaking_flag, reply)
+    try:
+        await ws.send_text(json.dumps({"type": "llm", "emotion": emotion, "text": "退下" if should_sleep else "解盘中"}))
+        await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
+        await ws.send_text(json.dumps({"type": "tts", "state": "sentence_start", "text": reply}))
+        t_tts = time.monotonic()
+        mp3_bytes = await call_volcengine_tts(reply, encoding="mp3", extra_instructions=inst)
+        tts_ms = (time.monotonic() - t_tts) * 1000
+        t_enc = time.monotonic()
+        packets, ref_pcm = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, mp3_bytes)
+        enc_ms = (time.monotonic() - t_enc) * 1000
+        print(f"[PERF] tts={tts_ms:.0f}ms enc={enc_ms:.0f}ms frames={len(packets)}")
+        record_spoken_text(speaking_flag, reply, duration_sec=len(packets) * 0.06)
+        await send_opus_stream(ws, packets, speaking_flag, ref_pcm16k=ref_pcm)
+    except (asyncio.CancelledError, RuntimeError):
+        pass
+    except Exception as exc:
+        print(f"[STREAM SPEAK WARN] {exc}")
+    except Exception as exc:
+        print(f"[TTS ERROR] {exc}")
+    finally:
+        speaking_flag["active"] = False
+        speaking_flag["ended_at"] = time.monotonic()
+        try:
+            await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+            if should_sleep:
+                await asyncio.sleep(0.2)
+                await ws.close(code=1000)
+        except Exception:
+            pass
+
+
+@app.websocket("/ws")
+async def xiaozhi_ws(ws: WebSocket):
+    device_mac = (ws.headers.get("device-id") or "").strip().lower() or "ec:d6:1b:d0:04:bc"
+    auth_hdr = (ws.headers.get("authorization") or "").strip()
+    sent_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+    expected_tok = db.get_or_create_device_token(device_mac)
+    if (sent_tok and expected_tok and sent_tok != expected_tok) or (os.getenv("ENFORCE_DEVICE_TOKEN") == "1" and expected_tok and sent_tok != expected_tok):
+        await ws.close(code=4401, reason="Invalid device token")
+        return
+    await ws.accept()
+    dev = db_touch_device(device_mac)
+    session_id = str(uuid.uuid4())
+    audio_queue: asyncio.Queue = asyncio.Queue(maxsize=120)
+    speaking_flag: Dict[str, Any] = {
+        "active": False,
+        "last_spoken_text": "",
+        "recent_spoken": [],
+        "ended_at": 0.0,
+        "playback_until": 0.0,
+        "last_activity": time.monotonic(),
+        "aec": WebRTCAecPipeline(stream_delay_ms=220),
+    }
+    _ws_dev = db_get_device(device_mac)
+    _ws_uid = int(_ws_dev.get("user_id") or 1) if _ws_dev else 1
+    ACTIVE_WS_CLIENTS.append(ws)
+    ACTIVE_WS_MACS[id(ws)] = device_mac.strip().lower()
+    ACTIVE_WS_USERS[id(ws)] = _ws_uid
+    ACTIVE_SPEAKING_FLAGS[id(ws)] = speaking_flag
+    active_reply_task: Optional[asyncio.Task] = None
+    asr_task: Optional[asyncio.Task] = None
+    idle_task: Optional[asyncio.Task] = None
+    last_asr_start = 0.0
+    IDLE_TIMEOUT_SEC = 45.0
+
+    async def idle_sleep_watchdog():
+        try:
+            while True:
+                await asyncio.sleep(2.0)
+                now = time.monotonic()
+                if speaking_flag["active"] or now <= speaking_flag.get("playback_until", 0.0):
+                    speaking_flag["last_activity"] = now
+                    continue
+                if now - speaking_flag.get("last_activity", now) >= IDLE_TIMEOUT_SEC:
+                    print(f"[IDLE SLEEP] {device_mac} silent for {IDLE_TIMEOUT_SEC}s, closing WS")
+                    try:
+                        await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+                        await ws.close(code=1000)
+                    except Exception:
+                        pass
+                    break
+        except asyncio.CancelledError:
+            pass
+
+    async def run_local_xiaozhi_asr_loop():
+        """小智同款本地极速管线：opuslib 内存直解 + WebRTC AEC3 + Silero VAD + SenseVoiceSmall（含情绪/咳嗽感知）。"""
+        nonlocal active_reply_task
+        session = local_asr.LocalVadAsrSession(threshold=0.38, min_silence_sec=0.68)
+        print(f"[LOCAL ASR] Active: opuslib + WebRTC AEC3 + Silero VAD (0.38/0.68s) + {local_asr.get_active_engine()}")
+        try:
+            while True:
+                pkt = await audio_queue.get()
+                if pkt is None:
+                    break
+                cur_dev = db_get_device(device_mac)
+                pcm = session.decoder.decode(pkt)
+                if not pcm:
+                    continue
+                if cur_dev.get("duplex_mode", "full") == "full":
+                    aec = speaking_flag.get("aec")
+                    if aec is not None and aec.enabled:
+                        pcm = aec.process_near_pcm16k(pcm)
+                elif speaking_flag["active"] or time.monotonic() <= speaking_flag.get("playback_until", 0.0) + 0.4:
+                    continue
+
+                results = await asyncio.to_thread(session.feed_pcm16k, pcm)
+                for item in results:
+                    text = (item.get("text") or "").strip()
+                    asr_ms = float(item.get("ms") or 0)
+                    emo = item.get("emotion") or ""
+                    evt = item.get("event") or ""
+                    if evt in ("Cough", "Sneeze") and not text:
+                        text = "（咳嗽了一声）" if evt == "Cough" else "（打了个喷嚏）"
+                    if not text:
+                        continue
+                    print(f"[LOCAL-ASR] ({asr_ms:.0f}ms emo={emo} evt={evt}) {text}")
+                    clean_t = re.sub(r"[\s，。！？、～…,.!?;:：；\"'“”‘’()（）]", "", text)
+                    # 彻底过滤纯标点（如单独的 “。”）和空噪点，不浪费 LLM/TTS
+                    if not clean_t and evt not in ("Cough", "Sneeze"):
+                        continue
+                    # 声纹识别（核心主人 + 已认识朋友 + 临时声纹聚类）
+                    seg_samples = item.get("samples")
+                    speaker_name: Optional[str] = None
+                    _sp_matched = False
+                    _sp_score = 0.0
+                    _sp_emb = None
+                    if seg_samples is not None and speaker_id.is_available():
+                        speaker_name, _sp_score, _sp_emb = await asyncio.to_thread(speaker_id.identify_speaker_with_emb, seg_samples)
+                        if speaker_name is not None:
+                            _sp_matched = True
+                            print(f"[SPEAKER-ID] matched={speaker_name} score={_sp_score:.2f}")
+                        elif speaking_flag.get("last_speaker") and (time.monotonic() - speaking_flag.get("last_speaker_ts", 0.0) < 6.0):
+                            speaker_name = speaking_flag["last_speaker"]
+                            print(f"[SPEAKER-ID] reuse={speaker_name} (short utterance)")
+                    # 唤醒词本身及开场白尾音在刚唤醒 2.2s 内直接忽略，避免与开场白撞车（动态兼容任意人设名字）
+                    if time.monotonic() <= speaking_flag.get("wake_suppress_until", 0.0):
+                        _wake_pname = ""
+                        try:
+                            _dev_w = db_get_device(device_mac)
+                            _pw = db.get_active_persona(_dev_w.get("user_id") if _dev_w else None)
+                            _wake_pname = (_pw.get("name") or "").strip() if _pw else ""
+                        except Exception:
+                            pass
+                        _wake_words = ["你好小蜜", "你好小明", "你好小米", "小蜜小蜜", "小米小米", "小灵小灵", "你好小灵", "小灵你好", "在呢", "请讲"]
+                        if _wake_pname:
+                            _wake_words.extend([_wake_pname, f"你好{_wake_pname}", f"{_wake_pname}{_wake_pname}"])
+                        if any(w in clean_t for w in _wake_words):
+                            if _sp_matched and speaker_name:
+                                speaking_flag["last_speaker"] = speaker_name
+                                speaking_flag["last_speaker_ts"] = time.monotonic()
+                            print(f"[WAKE ECHO IGNORED] {text}")
+                            continue
+                    mc = music_player.parse_music_command(text)
+                    is_ctrl_cmd = (parse_device_control_command(text, device_mac) is not None) or (
+                        mc is not None and mc.get("action") in ("stop", "next")
+                    )
+                    if (not is_ctrl_cmd) and is_recent_self_echo(text, speaking_flag, window_sec=18.0) and not is_barge_in_keyword(text):
+                        print(f"[ECHO IGNORED] {text}")
+                        aec_obj = speaking_flag.get("aec")
+                        if aec_obj is not None:
+                            aec_obj.report_echo_leak()
+                        continue
+                    # 播放/尾音窗口内的“声纹门控打断”（最稳防回声/防自言自语方案）：
+                    # 实测 AI 喇叭残余漏音得分仅 0.01~0.10，真人声纹得分 0.44~0.65。
+                    # 播放中或刚停播 0.8s 内，只有真人声纹达标 (>=0.32)、或明确打断词/控制指令才允许打断！
+                    _in_pb_win = speaking_flag["active"] or time.monotonic() <= speaking_flag.get("playback_until", 0.0) + 0.8
+                    if (
+                        _in_pb_win
+                        and (not is_ctrl_cmd)
+                        and (not is_barge_in_keyword(text))
+                        and speaker_id.is_available()
+                        and len(speaker_id.list_speakers()) > 0
+                    ):
+                        if (not _sp_matched) or (_sp_score < 0.32):
+                            print(f"[ECHO-VP BLOCKED] score={_sp_score:.2f} {text}")
+                            _blk_cnt = speaking_flag.get("vp_block_count", 0) + 1
+                            speaking_flag["vp_block_count"] = _blk_cnt
+                            if _blk_cnt % 3 == 0:
+                                aec_obj = speaking_flag.get("aec")
+                                if aec_obj is not None:
+                                    aec_obj.report_echo_leak()
+                            continue
+                    # 已通过全部回声/漏音过滤后：若是未录入的真人声音，自动聚类为 temp_1/temp_2...，供聊熟后询问并自主入库
+                    if speaker_name == "guest" and _sp_emb is not None and len(clean_t) >= 2:
+                        _tkey, _tcnt = speaker_id.cluster_temp_speaker(_sp_emb)
+                        speaker_name = _tkey
+                        speaking_flag["last_temp_key"] = _tkey
+                        print(f"[SPEAKER-ID] temp={_tkey} turns={_tcnt}")
+                    if _sp_matched and speaker_name:
+                        speaking_flag["last_speaker"] = speaker_name
+                        speaking_flag["last_speaker_ts"] = time.monotonic()
+                    if speaking_flag["active"] and len(clean_t) <= 1 and not is_barge_in_keyword(text):
+                        print(f"[TINY NOISE IGNORED] {text}")
+                        continue
+                    speaking_flag["last_activity"] = time.monotonic()
+                    if detect_sleep_intent(text):
+                        speaking_flag["active"] = False
+                        if active_reply_task and not active_reply_task.done():
+                            active_reply_task.cancel()
+                        active_reply_task = asyncio.create_task(handle_user_utterance(ws, device_mac, text, speaking_flag, emo, evt, speaker_name))
+                        return
+                    if speaking_flag["active"]:
+                        speaking_flag["active"] = False
+                        aec_obj = speaking_flag.get("aec")
+                        if aec_obj is not None:
+                            aec_obj.clear_far()
+                        try:
+                            await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+                        except Exception:
+                            pass
+                    if active_reply_task and not active_reply_task.done():
+                        active_reply_task.cancel()
+                    active_reply_task = asyncio.create_task(handle_user_utterance(ws, device_mac, text, speaking_flag, emo, evt, speaker_name))
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            print(f"[LOCAL ASR ERROR] {exc}")
+
+    async def run_realtime_asr_loop():
+        if local_asr.is_available():
+            await run_local_xiaozhi_asr_loop()
+            return
+        api_key = (db.get_setting("asr_api_key", "") or "").strip()
+        url = db.get_setting("asr_url", "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime")
+        model = db.get_setting("asr_model", "seed-asr-realtime-2.0")
+        if not api_key:
+            print("[ASR ERROR] 未配置火山实时 ASR API Key")
+            return
+        try:
+            async with websockets.connect(url, additional_headers={"X-Api-Key": api_key}, max_size=4 * 1024 * 1024, open_timeout=10) as asr_ws:
+                await asr_ws.send(json.dumps({
+                    "type": "session.create",
+                    "event_id": str(uuid.uuid4()),
+                    "session": {
+                        "type": "transcription",
+                        "audio": {
+                            "input": {
+                                "format": {"type": "pcm", "rate": 16000},
+                                "transcription": {"model": model, "delay": "low"},
+                                "turn_detection": {"type": "server_vad", "silence_duration_ms": 450},
+                            }
+                        },
+                    },
+                }))
+                session_ready = asyncio.Event()
+
+                async def sender():
+                    await session_ready.wait()
+                    batch: List[bytes] = []
+                    silent_count = 0
+                    silence_pcm = b"\x00" * (16000 * 2 * 180 // 1000)  # 180ms 数字静音保活包
+                    while True:
+                        pkt = await audio_queue.get()
+                        if pkt is None:
+                            break
+                        cur_dev = db_get_device(device_mac)
+                        # 播报期间 + 0.4s 尾音保护期：发送数字静音保活 ASR，既杜绝回声又零超时断线
+                        if cur_dev.get("duplex_mode", "half") != "full" and (
+                            speaking_flag["active"] or time.monotonic() <= speaking_flag.get("playback_until", 0.0) + 0.4
+                        ):
+                            batch.clear()
+                            silent_count += 1
+                            if silent_count >= 3:
+                                silent_count = 0
+                                try:
+                                    await asr_ws.send(json.dumps({
+                                        "type": "input_audio_buffer.append",
+                                        "event_id": str(uuid.uuid4()),
+                                        "audio": base64.b64encode(silence_pcm).decode("ascii"),
+                                    }))
+                                except Exception:
+                                    break
+                            continue
+                        silent_count = 0
+                        batch.append(pkt)
+                        if len(batch) >= 3:
+                            to_decode = batch
+                            batch = []
+                            try:
+                                pcm = await asyncio.to_thread(opus_packets_to_pcm16k, to_decode)
+                                if pcm and cur_dev.get("duplex_mode", "full") == "full":
+                                    aec = speaking_flag.get("aec")
+                                    if aec is not None and aec.enabled:
+                                        pcm = await asyncio.to_thread(aec.process_near_pcm16k, pcm)
+                                if pcm:
+                                    await asr_ws.send(json.dumps({
+                                        "type": "input_audio_buffer.append",
+                                        "event_id": str(uuid.uuid4()),
+                                        "audio": base64.b64encode(pcm).decode("ascii"),
+                                    }))
+                            except Exception:
+                                break
+
+                async def receiver():
+                    nonlocal active_reply_task
+                    async for raw in asr_ws:
+                        ev = json.loads(raw)
+                        etype = ev.get("type")
+                        if etype == "session.created":
+                            session_ready.set()
+                        elif etype == "conversation.item.input_audio_transcription.partial":
+                            pt = (ev.get("partial_transcript") or "").strip()
+                            if pt and speaking_flag["active"] and is_barge_in_keyword(pt):
+                                print(f"[BARGE-IN PARTIAL] {pt}")
+                                speaking_flag["active"] = False
+                                aec_obj = speaking_flag.get("aec")
+                                if aec_obj is not None:
+                                    aec_obj.clear_far()
+                                if active_reply_task and not active_reply_task.done():
+                                    active_reply_task.cancel()
+                                try:
+                                    await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+                                except Exception:
+                                    pass
+                        elif etype == "conversation.item.input_audio_transcription.completed":
+                            text = (ev.get("transcript") or "").strip()
+                            if not text:
+                                continue
+                            # 仅允许明确的硬件控制 / 停止 / 切歌指令绕过回声过滤，绝不让 AI 自己的点歌播报循环触发！
+                            mc = music_player.parse_music_command(text)
+                            is_ctrl_cmd = (parse_device_control_command(text, device_mac) is not None) or (
+                                mc is not None and mc.get("action") in ("stop", "next")
+                            )
+                            if (not is_ctrl_cmd) and is_recent_self_echo(text, speaking_flag, window_sec=18.0) and not is_barge_in_keyword(text):
+                                print(f"[ECHO IGNORED] {text}")
+                                continue
+                            # 播报/放歌期间，单个语气词（如“好/嗯/哦”）不打断正在讲的故事或歌曲
+                            clean_t = re.sub(r"[\s，。！？、～…,.!?]", "", text)
+                            if speaking_flag["active"] and len(clean_t) <= 1 and not is_barge_in_keyword(text):
+                                print(f"[TINY NOISE IGNORED] {text}")
+                                continue
+                            speaking_flag["last_activity"] = time.monotonic()
+                            if detect_sleep_intent(text):
+                                speaking_flag["active"] = False
+                                if active_reply_task and not active_reply_task.done():
+                                    active_reply_task.cancel()
+                                active_reply_task = asyncio.create_task(handle_user_utterance(ws, device_mac, text, speaking_flag))
+                                break
+                            if speaking_flag["active"]:
+                                speaking_flag["active"] = False
+                                aec_obj = speaking_flag.get("aec")
+                                if aec_obj is not None:
+                                    aec_obj.clear_far()
+                                try:
+                                    await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+                                except Exception:
+                                    pass
+                            if active_reply_task and not active_reply_task.done():
+                                active_reply_task.cancel()
+                            active_reply_task = asyncio.create_task(handle_user_utterance(ws, device_mac, text, speaking_flag))
+                        elif etype in ("error", "session.failed"):
+                            print(f"[ASR EVENT ERROR] {ev}")
+                            session_ready.set()
+                            break
+
+                await asyncio.gather(sender(), receiver())
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            print(f"[ASR LOOP ERROR] {exc}")
+
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if msg.get("text"):
+                data = json.loads(msg["text"])
+                mtype = data.get("type")
+                if mtype == "hello":
+                    await ws.send_text(json.dumps({
+                        "type": "hello",
+                        "transport": "websocket",
+                        "session_id": session_id,
+                        "audio_params": {"format": "opus", "sample_rate": 24000, "channels": 1, "frame_duration": 60},
+                    }))
+                elif mtype == "listen" and data.get("state") in ("start", "detect"):
+                    speaking_flag["last_activity"] = time.monotonic()
+                    if data.get("state") == "detect":
+                        speaking_flag["wake_suppress_until"] = time.monotonic() + 2.5
+                        if active_reply_task and not active_reply_task.done():
+                            active_reply_task.cancel()
+                        async def _smart_greet():
+                            greet = await generate_smart_wake_greeting(device_mac)
+                            if greet:
+                                await speak_proactive_message(ws, greet, emotion="happy", inst=["台湾腔", "温柔亲昵带笑", "简短自然"])
+                        active_reply_task = asyncio.create_task(_smart_greet())
+                    if asr_task is None or asr_task.done():
+                        asr_task = asyncio.create_task(run_realtime_asr_loop())
+                    if idle_task is None or idle_task.done():
+                        idle_task = asyncio.create_task(idle_sleep_watchdog())
+                elif mtype == "proactive":
+                    with db.get_conn() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute("SELECT * FROM reminders WHERE status = 'pending' ORDER BY due_time ASC LIMIT 1")
+                            rem = cur.fetchone()
+                    if rem:
+                        nxt_due = tools_extra.next_due_time(rem.get("due_time") or "", rem.get("repeat_rule") or "once")
+                        with db.get_conn() as conn:
+                            with conn.cursor() as cur:
+                                if nxt_due:
+                                    cur.execute("UPDATE reminders SET status='scheduled', due_time=%s, generated_speech='' WHERE id=%s", (nxt_due, rem["id"]))
+                                else:
+                                    cur.execute("UPDATE reminders SET status='spoken' WHERE id=%s", (rem["id"],))
+                        rem_text = (rem.get("text") or "").strip()
+                        if rem_text.startswith("【放歌】"):
+                            song_name = rem_text.replace("【放歌】", "", 1).strip() or "晴天"
+                            await play_music_and_stream(ws, device_mac, song_name, speaking_flag)
+                            continue
+                        speech = (rem.get("generated_speech") or "").strip()
+                        emotion = rem.get("emotion") or "happy"
+                        inst_str = rem.get("instructions") or "轻快自然"
+                        if not speech:
+                            gen = await generate_natural_reminder_speech(rem_text)
+                            speech = (gen.get("reply") or "").strip() or f"哎，你是不是还有件事：{rem_text}，别忘了哈。"
+                            emotion = gen.get("emotion") or "happy"
+                            inst_str = "、".join(gen.get("instructions") or ["轻快自然"])
+                        inst_list = [s.strip() for s in re.split(r"[,，、；;]", inst_str) if s.strip()]
+                        await speak_proactive_message(ws, speech, emotion=emotion, inst=inst_list)
+                        db_append_message(device_mac, "assistant", speech, emotion, inst_str)
+                    await asyncio.sleep(0.2)
+                    await ws.close(code=1000)
+                    break
+                elif mtype == "abort":
+                    speaking_flag["active"] = False
+                    if active_reply_task and not active_reply_task.done():
+                        active_reply_task.cancel()
+            elif msg.get("bytes"):
+                await audio_queue.put(msg["bytes"])
+                now_m = time.monotonic()
+                if (asr_task is None or asr_task.done()) and (now_m - last_asr_start > 1.5):
+                    last_asr_start = now_m
+                    asr_task = asyncio.create_task(run_realtime_asr_loop())
+    except WebSocketDisconnect:
+        pass
+    finally:
+        speaking_flag["active"] = False
+        if ws in ACTIVE_WS_CLIENTS:
+            ACTIVE_WS_CLIENTS.remove(ws)
+        ACTIVE_WS_MACS.pop(id(ws), None)
+        ACTIVE_WS_USERS.pop(id(ws), None)
+        ACTIVE_SPEAKING_FLAGS.pop(id(ws), None)
+        await audio_queue.put(None)
+        if active_reply_task and not active_reply_task.done():
+            active_reply_task.cancel()
+        if asr_task and not asr_task.done():
+            asr_task.cancel()
+        if idle_task and not idle_task.done():
+            idle_task.cancel()
+
+
+@app.get("/")
+async def index():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app:app", host="0.0.0.0", port=8090, reload=False)
