@@ -87,9 +87,9 @@ else
   DB_PASS="${MYSQL_PASSWORD:-$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16)}"
   if command -v mysql >/dev/null 2>&1; then
     MYSQL_ROOT_PW="${MYSQL_ROOT_PASSWORD:-}"
-    if [ -z "${MYSQL_ROOT_PW}" ] && [ -t 0 ]; then
-      read -r -s -p "请输入 MySQL root 密码（若本地免密直接回车）: " MYSQL_ROOT_PW
-      echo ""
+    if [ -z "${MYSQL_ROOT_PW}" ] && [ -r /dev/tty ]; then
+      read -r -s -p "请输入 MySQL root 密码（若本地免密直接回车）: " MYSQL_ROOT_PW < /dev/tty
+      echo "" > /dev/tty
     fi
     MYSQL_ARGS=(-h"${DB_HOST}" -P"${DB_PORT}" -uroot)
     [ -n "${MYSQL_ROOT_PW}" ] && MYSQL_ARGS+=(-p"${MYSQL_ROOT_PW}")

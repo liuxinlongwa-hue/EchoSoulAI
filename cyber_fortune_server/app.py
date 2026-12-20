@@ -2103,7 +2103,12 @@ async def api_setup_admin(request: Request, response: Response):
                     tpl["prompt_base"], json.dumps({f["key"]: f.get("default", "") for f in tpl["fields"]}, ensure_ascii=False),
                     tpl["default_voice"], db.now_str(),
                 ))
-    token = auth.make_session_token(uid, username, "admin")
+    token = auth.generate_token()
+    exp = (dt.datetime.now() + dt.timedelta(days=SESSION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (%s, %s, %s, %s)",
+                        (token, uid, exp, db.now_str()))
     response.set_cookie(
         "echosoul_token", token,
         httponly=True, samesite="lax",
