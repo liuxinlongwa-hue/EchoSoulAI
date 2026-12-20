@@ -416,7 +416,15 @@ def format_ziwei_context(params: Dict[str, Any], chart: Dict[str, Any]) -> str:
 
 # ---------- 数据库业务辅助 ----------
 
-def db_append_message(device_mac: str, role: str, content: str, emotion: str = "", instructions: str = "", user_id: Optional[int] = None) -> None:
+def db_append_message(
+    device_mac: str,
+    role: str,
+    content: str,
+    emotion: str = "",
+    instructions: str = "",
+    user_id: Optional[int] = None,
+    speaker_name: str = "",
+) -> None:
     if not (content or "").strip():
         return
     uid = user_id
@@ -427,8 +435,8 @@ def db_append_message(device_mac: str, role: str, content: str, emotion: str = "
     with db.get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO messages (user_id, device_mac, role, content, emotion, instructions, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                (uid, device_mac, role, content.strip(), emotion, instructions, db.now_str()),
+                "INSERT INTO messages (user_id, device_mac, role, speaker_name, content, emotion, instructions, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                (uid, device_mac, role, (speaker_name or "")[:64], content.strip(), emotion, instructions, db.now_str()),
             )
 
 
@@ -489,20 +497,306 @@ def db_add_memory(fact: str, category: str = "general", user_id: Optional[int] =
                 )
 
 
+def _fuzzy_time_label(ts_val: Any, now_dt: Optional[dt.datetime] = None) -> str:
+    """将数据库时间戳转为真人式模糊口语时间（如“刚刚、大概半小时前、今天凌晨、昨天上午、前几天”），不报几点几分几秒。"""
+    now_dt = now_dt or dt.datetime.now()
+    if isinstance(ts_val, dt.datetime):
+        t = ts_val
+    else:
+        try:
+            t = dt.datetime.strptime(str(ts_val)[:19], "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            try:
+                t = dt.datetime.strptime(str(ts_val)[:16], "%Y-%m-%d %H:%M")
+            except Exception:
+                return "前阵子"
+    diff_sec = (now_dt - t).total_seconds()
+    if diff_sec < 0:
+        return "刚刚"
+    if diff_sec < 180:
+        return "刚刚"
+    if diff_sec < 720:
+        return "刚没多久"
+    if diff_sec < 1500:
+        return "十来分钟前"
+    if diff_sec < 2700:
+        return "大概半小时前"
+    if diff_sec < 5400:
+        return "大概一小时前"
+    if diff_sec < 10800:
+        return "两三小时前"
+
+    h = t.hour
+    if h < 6:
+        part = "凌晨"
+    elif h < 9:
+        part = "早上"
+    elif h < 12:
+        part = "上午"
+    elif h < 14:
+        part = "中午"
+    elif h < 18:
+        part = "下午"
+    elif h < 20:
+        part = "傍晚"
+    else:
+        part = "晚上"
+
+    day_diff = (now_dt.date() - t.date()).days
+    if day_diff == 0:
+        return f"今天{part}"
+    if day_diff == 1:
+        return f"昨天{part}"
+    if day_diff == 2:
+        return f"前天{part}"
+    if day_diff <= 7:
+        return f"前几天{part}" if day_diff >= 4 else f"{day_diff}天前{part}"
+    if day_diff <= 21:
+        return f"大概{max(1, day_diff // 7)}周前"
+    if day_diff <= 45:
+        return "上个月"
+    return "挺久之前"
+
+
+def is_diary_enabled(user_id: Optional[int] = None) -> bool:
+    uid = int(user_id or 1)
+    v = (db.get_setting(f"diary_enabled_{uid}", "1") or "1").strip().lower()
+    return v not in ("0", "false", "no", "off")
+
+
+def _format_fuzzy_duration(sec: float) -> str:
+    """将秒数转为真人式模糊时长（如“不到五分钟”、“二十来分钟”、“一个多小时”）。"""
+    s = max(0.0, float(sec or 0.0))
+    if s < 60:
+        return "一会儿"
+    m = s / 60.0
+    if m < 5:
+        return "不到五分钟"
+    if m < 12:
+        return "大概十分钟"
+    if m < 25:
+        return "二十来分钟"
+    if m < 45:
+        return "大概半小时"
+    if m < 75:
+        return "大概一小时"
+    h = m / 60.0
+    if h < 1.8:
+        return "一个多小时"
+    if h < 10:
+        return f"大概 {round(h)} 小时"
+    return f"足足 {round(h)} 个小时"
+
+
+def _daily_life_key(user_id: Optional[int], day_str: Optional[str] = None) -> str:
+    uid = int(user_id or 1)
+    d = day_str or dt.date.today().isoformat()
+    return f"daily_life_{uid}_{d}"
+
+
+def get_daily_life_stats(user_id: Optional[int] = None, day_str: Optional[str] = None) -> Dict[str, Any]:
+    uid = int(user_id or 1)
+    key = _daily_life_key(uid, day_str)
+    default = {
+        "sleep_seconds": 0.0,
+        "wake_count": 0,
+        "night_wake_count": 0,
+        "chat_turns": 0,
+        "diaries_written": 0,
+        "last_sleep_at": 0.0,
+        "last_slept_dur_sec": 0.0,
+        "growth_note": "",
+    }
+    try:
+        raw = db.get_setting(key, "") or ""
+        if raw:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                default.update(obj)
+    except Exception:
+        pass
+    return default
+
+
+def save_daily_life_stats(stats: Dict[str, Any], user_id: Optional[int] = None, day_str: Optional[str] = None) -> None:
+    uid = int(user_id or 1)
+    key = _daily_life_key(uid, day_str)
+    try:
+        db.set_setting(key, json.dumps(stats, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def get_days_together(user_id: Optional[int] = None) -> int:
+    uid = int(user_id or 1)
+    k = f"first_met_date_{uid}"
+    raw = (db.get_setting(k, "") or "").strip()
+    today = dt.date.today()
+    if not raw:
+        db.set_setting(k, today.isoformat())
+        return 1
+    try:
+        d0 = dt.date.fromisoformat(raw[:10])
+        return max(1, (today - d0).days + 1)
+    except Exception:
+        return 1
+
+
+def record_life_wake(user_id: Optional[int]) -> float:
+    """记录一次唤醒，自动结算距离上次睡下的睡眠时长。"""
+    st = get_daily_life_stats(user_id)
+    now_ts = time.time()
+    last_sleep = float(st.get("last_sleep_at") or 0.0)
+    slept = 0.0
+    if last_sleep > 0 and now_ts > last_sleep:
+        # 单段最长按 14 小时封顶，防止长期断电把今天统计撑爆
+        slept = min(now_ts - last_sleep, 14 * 3600.0)
+        if slept >= 30.0:
+            st["sleep_seconds"] = float(st.get("sleep_seconds") or 0.0) + slept
+            st["last_slept_dur_sec"] = slept
+    st["wake_count"] = int(st.get("wake_count") or 0) + 1
+    hm = dt.datetime.now().hour * 60 + dt.datetime.now().minute
+    if hm >= 23 * 60 + 30 or hm < 7 * 60:
+        st["night_wake_count"] = int(st.get("night_wake_count") or 0) + 1
+    st["last_sleep_at"] = 0.0
+    save_daily_life_stats(st, user_id)
+    return slept
+
+
+def record_life_sleep(user_id: Optional[int]) -> None:
+    st = get_daily_life_stats(user_id)
+    st["last_sleep_at"] = time.time()
+    save_daily_life_stats(st, user_id)
+
+
+def record_life_event(user_id: Optional[int], field: str, delta: int = 1) -> None:
+    st = get_daily_life_stats(user_id)
+    st[field] = int(st.get(field) or 0) + delta
+    save_daily_life_stats(st, user_id)
+
+
+def db_today_diary_count(user_id: Optional[int] = None) -> int:
+    uid = int(user_id or 1)
+    try:
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM diary_notes WHERE user_id=%s AND DATE(created_at)=CURDATE()",
+                    (uid,),
+                )
+                row = cur.fetchone()
+                return int((row or {}).get("cnt") or 0)
+    except Exception:
+        return 0
+
+
+def _format_exact_hm(sec: float) -> str:
+    """仪表盘精确睡眠时长展示（如“0 分钟”、“12 分钟”、“1 小时 25 分钟”）。"""
+    total_m = int(max(0.0, float(sec or 0.0)) // 60)
+    if total_m < 60:
+        return f"{total_m} 分钟"
+    h, m = divmod(total_m, 60)
+    return f"{h} 小时 {m} 分钟" if m > 0 else f"{h} 小时"
+
+
+def get_effective_sleep_seconds(st: Dict[str, Any]) -> Tuple[float, bool, float]:
+    """返回 (今日累计总睡眠秒数含正在睡的这段, 是否正在睡, 当前这一觉已睡秒数)。"""
+    base = float(st.get("sleep_seconds") or 0.0)
+    last_sleep = float(st.get("last_sleep_at") or 0.0)
+    now_ts = time.time()
+    if last_sleep > 0 and now_ts > last_sleep:
+        cur = min(now_ts - last_sleep, 14 * 3600.0)
+        return base + cur, True, cur
+    return base, False, 0.0
+
+
+def build_daily_life_context(user_id: Optional[int]) -> str:
+    st = get_daily_life_stats(user_id)
+    days = get_days_together(user_id)
+    today_diaries = db_today_diary_count(user_id)
+    eff_sleep, _is_slp, _cur_slp = get_effective_sleep_seconds(st)
+    sleep_txt = _format_fuzzy_duration(eff_sleep) if eff_sleep >= 60 else "还没怎么睡"
+    last_slept = float(st.get("last_slept_dur_sec") or 0.0)
+    last_txt = f"刚才那一觉大概睡了{_format_fuzzy_duration(last_slept)}，" if last_slept >= 60 else ""
+    growth = (st.get("growth_note") or "").strip()
+    g_txt = f" 今日小成长：{growth}。" if growth else ""
+    return (
+        f"\n【你自己的今日生活与成长（仅作自我认知背景）】相伴第 {days} 天；"
+        f"{last_txt}今天累计睡了{sleep_txt}，被叫醒 {int(st.get('wake_count') or 0)} 次"
+        f"（其中深夜 {int(st.get('night_wake_count') or 0)} 次），聊了 {int(st.get('chat_turns') or 0)} 句，"
+        f"在小本本写了 {today_diaries} 篇随笔。{g_txt}"
+        " 严禁主动播报统计数字！只在对方问起“你睡了多久/今天干嘛了/被叫几次/长大了吗”时用自然口语带点小情绪地说出来。"
+    )
+
+
+def db_add_diary_note(content: str, user_id: Optional[int] = None, mood: str = "", theme: str = "") -> int:
+    content = (content or "").strip()
+    if not content:
+        return 0
+    uid = int(user_id or 1)
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO diary_notes (user_id, content, mood, theme, created_at) VALUES (%s, %s, %s, %s, %s)",
+                (uid, content, (mood or "")[:32], (theme or "")[:64], db.now_str()),
+            )
+            nid = cur.lastrowid
+    record_life_event(uid, "diaries_written", 1)
+    return nid
+
+
+def db_recent_diary_notes(user_id: Optional[int] = None, limit: int = 4) -> List[Dict[str, Any]]:
+    uid = int(user_id or 1)
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, content, mood, theme, created_at FROM diary_notes WHERE user_id=%s ORDER BY id DESC LIMIT %s",
+                (uid, int(limit)),
+            )
+            return list(cur.fetchall())
+
+
+def db_last_diary_age_sec(user_id: Optional[int] = None) -> float:
+    rows = db_recent_diary_notes(user_id=user_id, limit=1)
+    if not rows:
+        return 1e9
+    t = rows[0].get("created_at")
+    if isinstance(t, dt.datetime):
+        return max(0.0, (dt.datetime.now() - t).total_seconds())
+    return 1e9
+
+
+def db_migrate_legacy_diaries() -> None:
+    """一次性迁移旧 memories 中 category='小灵日记' 的记录到独立 diary_notes 表，保持长期记忆纯净。"""
+    try:
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, user_id, fact, created_at FROM memories WHERE category='小灵日记' ORDER BY id ASC")
+                old = list(cur.fetchall())
+                for r in old:
+                    cur.execute(
+                        "INSERT INTO diary_notes (user_id, content, mood, theme, created_at) VALUES (%s, %s, '', '历史迁移', %s)",
+                        (int(r.get("user_id") or 1), (r.get("fact") or "").strip(), r.get("created_at") or db.now_str()),
+                    )
+                    cur.execute("DELETE FROM memories WHERE id=%s", (r["id"],))
+                if old:
+                    print(f"[DIARY MIGRATE] Moved {len(old)} legacy diary rows from memories -> diary_notes")
+    except Exception as exc:
+        print(f"[DIARY MIGRATE WARN] {exc}")
+
+
 def db_memories_context(query: str = "", user_id: Optional[int] = None) -> str:
-    """混合相关性检索：置顶记忆 + 与当前话题最相关的 6 条旧记忆 + 最近 6 条新记忆（轻量零额外内存）。"""
+    """长期记忆库（纯净事实）+ 小灵小本本（仅在开关开启时按需抽最多 2 条作潜意识背景）。"""
     with db.get_conn() as conn:
         with conn.cursor() as cur:
             if user_id is not None:
-                cur.execute("SELECT id, fact, created_at, pinned FROM memories WHERE user_id=%s ORDER BY pinned DESC, id DESC LIMIT 200", (user_id,))
+                cur.execute("SELECT id, fact, created_at, pinned FROM memories WHERE user_id=%s AND category!='小灵日记' ORDER BY pinned DESC, id DESC LIMIT 200", (user_id,))
             else:
-                cur.execute("SELECT id, fact, created_at, pinned FROM memories ORDER BY pinned DESC, id DESC LIMIT 200")
-            rows = list(cur.fetchall())
-    if not rows:
-        return ""
+                cur.execute("SELECT id, fact, created_at, pinned FROM memories WHERE category!='小灵日记' ORDER BY pinned DESC, id DESC LIMIT 200")
+            fact_rows = list(cur.fetchall())
 
-    pinned = [r for r in rows if r.get("pinned")]
-    others = [r for r in rows if not r.get("pinned")]
+    pinned = [r for r in fact_rows if r.get("pinned")]
+    others = [r for r in fact_rows if not r.get("pinned")]
     selected_ids = {r["id"] for r in pinned}
     picked: List[Dict[str, Any]] = list(pinned[:6])
 
@@ -525,12 +819,43 @@ def db_memories_context(query: str = "", user_id: Optional[int] = None) -> str:
             picked.append(r)
             selected_ids.add(r["id"])
 
-    lines = ["【长期记忆（你记住的关于用户的事）】"]
-    for r in picked:
-        tag = "[置顶]" if r["pinned"] else ""
-        t = r["created_at"].strftime("%Y-%m-%d %H:%M") if isinstance(r["created_at"], dt.datetime) else str(r["created_at"])
-        lines.append(f"- {tag}[{t}] {r['fact']}")
-    return "\n".join(lines)
+    sections: List[str] = []
+    _now_dt = dt.datetime.now()
+    if picked:
+        lines = ["【长期记忆（你记住的关于用户的事）】"]
+        for r in picked:
+            tag = "[置顶]" if r["pinned"] else ""
+            t_lbl = _fuzzy_time_label(r["created_at"], _now_dt)
+            lines.append(f"- {tag}[{t_lbl}] {r['fact']}")
+        sections.append("\n".join(lines))
+
+    # 小灵的小本本：受开关控制，绝不无条件塞进每轮对话，只在话赶话契合时最多抽 2 条作潜意识背景
+    if is_diary_enabled(user_id):
+        diary_rows = db_recent_diary_notes(user_id=user_id, limit=30)
+        if diary_rows:
+            _q = query or ""
+            _want_diary = any(k in _q for k in ("日记", "小本本", "想我", "刚才干嘛", "等我", "没人理", "之前在想", "小秘密"))
+            _diary_picked: List[Dict[str, Any]] = []
+            if _want_diary:
+                _diary_picked = diary_rows[:2]
+            elif q_bg:
+                _d_scored = []
+                for r in diary_rows:
+                    bg = _text_bigrams(r.get("content") or "")
+                    sc = len(q_bg & bg) if bg else 0
+                    if sc >= 2:
+                        _d_scored.append((sc, r))
+                _d_scored.sort(key=lambda x: x[0], reverse=True)
+                _diary_picked = [r for _, r in _d_scored[:2]]
+            if _diary_picked:
+                dlines = ["【小本本随笔（仅作潜意识背景，严禁原句照念或开头直接背诵）】"]
+                for r in _diary_picked:
+                    t_lbl = _fuzzy_time_label(r["created_at"], _now_dt)
+                    dlines.append(f"- [{t_lbl}] {r['content']}")
+                dlines.append("使用规则：1) 不要把上面原话念出来！只在话赶话正好说到时，用当下全新的口吻侧面流露、延展或小吐槽一点点；2) 提及时间只用“刚刚/刚没多久/今天凌晨/昨天上午/前几天”等自然口语，绝不报几点几分几秒！")
+                sections.append("\n".join(dlines))
+
+    return "\n\n".join(sections)
 
 
 def db_add_reminder(due_time: str, text: str, repeat_rule: str = "once", user_id: Optional[int] = None) -> int:
@@ -717,6 +1042,7 @@ async def call_volcengine_tts(
     persona: Optional[Dict[str, Any]] = None,
     encoding: str = "mp3",
     extra_instructions: Optional[List[str]] = None,
+    volume_override: Optional[float] = None,
 ) -> bytes:
     api_key = (db.get_setting("tts_api_key", "") or "").strip()
     if not api_key:
@@ -737,7 +1063,7 @@ async def call_volcengine_tts(
         },
         "voice_settings": {
             "speed": float(persona.get("speed") if persona.get("speed") is not None else 1.0),
-            "volume": float(persona.get("volume") if persona.get("volume") is not None else 1.0),
+            "volume": max(0.5, min(2.0, float(volume_override if volume_override is not None else (persona.get("volume") if persona.get("volume") is not None else 1.0)))),
             "pitch": int(persona.get("pitch") or 0),
             "fidelity_boost": True,
             "dialect_boost": dialect_boost,
@@ -895,7 +1221,7 @@ class WebRTCAecPipeline:
                 noise_suppression=True,
                 high_pass_filter=True,
                 auto_gain_control=True,
-                ns_level=1,
+                ns_level=int(os.getenv("AEC_NS_LEVEL", "0")),
                 stream_delay_ms=stream_delay_ms,
             )
 
@@ -1040,15 +1366,93 @@ def _zh_wake_words_to_pinyin(raw: str) -> str:
     return ",".join(out) if out else "xiao ling xiao ling,ni hao xiao ling,xiao ling ni hao"
 
 
-async def generate_smart_wake_greeting(device_mac: str) -> str:
-    """唤醒瞬间尚未验证声纹：结合当前时段 + 可选后台风格引导，由 AI 实时生成自然中性应声。"""
+def _get_companion_mood_state(now_dt: Optional[dt.datetime] = None) -> Dict[str, Any]:
+    """小灵自己的作息与心情状态机（按时段自动切换语速、灯效与睡意，像真人一样有自己的生活节奏）。"""
+    now_dt = now_dt or dt.datetime.now()
+    hm = now_dt.hour * 60 + now_dt.minute
+    if hm >= 23 * 60 + 30 or hm < 7 * 60:
+        return {
+            "phase": "late_night",
+            "hint": "你这会儿已经困得有点迷糊了，语气软绵绵、轻轻慢慢的，像深夜被窝里轻声回应，偶尔轻轻关心对方怎么还没睡。",
+            "wake_hint": "你正在睡觉突然被叫醒，带一点**睡眼惺忪、刚睁眼迷糊**的感觉（可偶尔加一个 [yawn] 或轻哼“唔…”），声音软轻简短（3~9 个字），不要叫任何具体名字/昵称。",
+            "emotion": "sleepy",
+            "led": "warm_candle",
+            "speed_cap": 0.88,
+        }
+    if hm < 9 * 60:
+        return {
+            "phase": "morning_wake",
+            "hint": "早上刚醒来不久，声音轻柔清爽、带着一点早安元气感。",
+            "wake_hint": "早上刚醒，声音软软的带着早安清爽感，自然简短应一声（3~8 个字），不要叫具体名字/昵称。",
+            "emotion": "happy",
+            "led": "standard",
+            "speed_cap": 0.96,
+        }
+    if hm < 12 * 60:
+        return {
+            "phase": "morning",
+            "hint": "上午精神不错，说话清醒干脆、轻快自然。",
+            "wake_hint": "自然轻快地简短应一声（2~8 个字），不要叫具体名字/昵称。",
+            "emotion": "happy",
+            "led": None,
+            "speed_cap": 1.0,
+        }
+    if hm < 14 * 60:
+        return {
+            "phase": "noon",
+            "hint": "午后略带一点小慵懒，像饭后一起闲聊一样松弛温柔。",
+            "wake_hint": "午后轻松懒洋洋地简短应一声（2~8 个字），不要叫具体名字/昵称。",
+            "emotion": "neutral",
+            "led": None,
+            "speed_cap": 0.95,
+        }
+    if hm < 19 * 60:
+        return {
+            "phase": "afternoon",
+            "hint": "下午状态平稳松弛，像平时坐在桌边随口聊天。",
+            "wake_hint": "自然松弛地简短应一声（2~8 个字），不要叫具体名字/昵称。",
+            "emotion": "neutral",
+            "led": None,
+            "speed_cap": 0.98,
+        }
+    return {
+        "phase": "evening",
+        "hint": "晚上放松温柔，像忙碌一天后窝在一起轻松聊天。",
+        "wake_hint": "晚间温柔松弛地简短应一声（2~8 个字），不要叫具体名字/昵称。",
+        "emotion": "happy",
+        "led": None,
+        "speed_cap": 0.95,
+    }
+
+
+def _strip_inline_tts_tags(text: str) -> str:
+    """存入历史与房间记忆前清理 Seed-TTS 副语言标签，避免历史污染。"""
+    return re.sub(r"\[(?:laughs|laugh|sigh|giggle|whisper|yawn|happy|sad|angry)\]", "", text or "", flags=re.I).strip()
+
+
+def _maybe_schedule_life_followup(user_text: str, user_id: Optional[int]) -> None:
+    """跨天伏笔惦记：随口提到大事（面试/考试/见客户/答辩/体检/比赛/出差）时，自动安排隔天温情回访。"""
+    if not user_text or user_id is None:
+        return
+    for kw in ("面试", "考试", "见客户", "答辩", "手术", "体检", "比赛", "相亲", "出差"):
+        if kw in user_text and any(t in user_text for t in ("明天", "后天", "周五", "这周", "下周", "下午", "早上")):
+            days = 2 if "后天" in user_text else 1
+            due = (dt.datetime.now() + dt.timedelta(days=days)).replace(hour=20, minute=15)
+            schedule_followup_once(due, f"随口关心一下用户：上次提到的「{kw}」进展怎么样啦，累不累", user_id=user_id)
+            print(f"[FOLLOWUP] Scheduled life check-in for '{kw}' at {due.strftime('%Y-%m-%d %H:%M')}")
+            break
+
+
+async def generate_smart_wake_greeting(device_mac: str) -> Tuple[str, str, List[str], Optional[str]]:
+    """唤醒瞬间：结合当前时段作息状态（深夜睡眼惺忪！）由 AI 实时生成自然中性应声。返回 (text, emotion, inst, led)。"""
+    now_dt = dt.datetime.now()
+    mstate = _get_companion_mood_state(now_dt)
     try:
         dev = db_get_device(device_mac)
         uid = dev.get("user_id") if dev else None
         llm_cfg = db.get_active_llm(uid)
         if not llm_cfg:
             raise RuntimeError("no active llm")
-        now_dt = dt.datetime.now()
         persona = db.get_active_persona(uid)
         _wake_ai_name = (persona.get("name") or "小灵").strip() if persona else "小灵"
         _wake_guide = (db.get_setting("wake_greeting", "") or "").strip()
@@ -1057,7 +1461,7 @@ async def generate_smart_wake_greeting(device_mac: str) -> str:
         _guide_txt = f"\n风格要求：{_wake_guide}" if _wake_guide else ""
         sys_p = (
             f"你是「{_wake_ai_name}」。当前时间：{now_dt.strftime('%Y-%m-%d %H:%M')}。"
-            "刚刚有人喊了你的名字，但你还不知道对方是谁。请现场回一句超自然、友善、中性的简短应声（2~8个字）。"
+            f"{mstate['wake_hint']}"
             "严禁叫老公、老婆或任何具体姓名/昵称，也不要提任何待办或隐私。"
             + _guide_txt
         )
@@ -1065,32 +1469,194 @@ async def generate_smart_wake_greeting(device_mac: str) -> str:
         async def _collect():
             nonlocal text
             async for d in llm_hub.chat_completion_stream(
-                llm_cfg, [{"role": "system", "content": sys_p}, {"role": "user", "content": "（刚被叫醒）"}]
+                llm_cfg, [{"role": "system", "content": sys_p}, {"role": "user", "content": "（你刚在待机睡觉，有人喊醒了你）"}]
             ):
                 text += d
-                if len(text) >= 14:
+                if len(text) >= 18:
                     break
         await asyncio.wait_for(_collect(), timeout=1.8)
         text = text.strip(" \n\"'“”‘’")
         if text:
-            return text
+            inst = ["轻柔带睡意", "语速稍慢"] if mstate["phase"] == "late_night" else ["自然松弛"]
+            return text, mstate["emotion"], inst, mstate["led"]
     except Exception as exc:
         print(f"[WAKE GREET WARN] {exc}")
-    return "欸，在喔～"
+    if mstate["phase"] == "late_night":
+        return "唔…[yawn] 嗯？怎么这么晚叫我呀…", "sleepy", ["轻柔带睡意", "语速稍慢"], "warm_candle"
+    return "欸，在喔～", mstate["emotion"], ["自然松弛"], mstate["led"]
 
 
-async def speak_proactive_message(ws: WebSocket, text: str, emotion: str = "happy", inst: Optional[List[str]] = None) -> None:
+def _get_owner_appellation(persona: Optional[Dict[str, Any]] = None) -> str:
+    """动态读取当前角色对用户的专属称呼（绝不钉死为“主人”）。"""
+    params = (persona or {}).get("params") or {}
+    for k in ("user_call", "nickname"):
+        v = (params.get(k) or "").strip()
+        if v and v not in ("你", "朋友"):
+            return v
+    try:
+        known = [n for n in speaker_id.list_speakers() if n and not n.startswith("temp_")]
+        if known:
+            return known[0]
+    except Exception:
+        pass
+    return (params.get("user_call") or params.get("nickname") or "你").strip()
+
+
+async def generate_idle_mutter_and_diary(user_id: Optional[int]) -> Tuple[str, str]:
+    """太久没人理时：拥有真实自己的小生活——随机挑主题（猜对方在忙啥、查天气、回忆去过的地方/话题、计划明天要小凶对方、写小感激等），绝不千篇一律！"""
+    import random
+    now_dt = dt.datetime.now()
+    fuzzy_now = _fuzzy_time_label(now_dt, now_dt)
+    _h = now_dt.hour
+    _period = "凌晨" if _h < 6 else "早上" if _h < 9 else "上午" if _h < 12 else "中午" if _h < 14 else "下午" if _h < 18 else "傍晚" if _h < 20 else "晚上"
+    mstate = _get_companion_mood_state(now_dt)
+    persona = db.get_active_persona(user_id)
+    call_name = _get_owner_appellation(persona)
+    ai_name = (persona.get("name") or "小灵").strip() if persona else "小灵"
+
+    # 拉取近期日记去重 + 近期聊天素材 + 可选实时天气，让每次自言自语和日记都有真实内容发散
+    recent_diaries: List[str] = []
+    recent_topics: List[str] = []
+    live_weather = ""
+    try:
+        recent_diaries = [(r.get("content") or "").strip() for r in db_recent_diary_notes(user_id=user_id, limit=4) if r.get("content")]
+    except Exception:
+        pass
+    try:
+        # 优先读取「今天」的真实对话（最多 60 条），并做严格字符预算（<=1600 字 ≈ 900~1100 tokens），防止 token 挤爆
+        MAX_TOPIC_CHARS = 1600
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT role, speaker_name, content, created_at FROM messages WHERE user_id=%s AND DATE(created_at)=CURDATE() ORDER BY id DESC LIMIT 60",
+                    (int(user_id or 1),),
+                )
+                today_rows = list(cur.fetchall())
+                if len(today_rows) < 6:
+                    cur.execute(
+                        "SELECT role, speaker_name, content, created_at FROM messages WHERE user_id=%s ORDER BY id DESC LIMIT 24",
+                        (int(user_id or 1),),
+                    )
+                    today_rows = list(cur.fetchall())
+        picked_lines: List[str] = []
+        used_chars = 0
+        for r in today_rows:
+            c = (r.get("content") or "").strip()
+            if not c or len(c) < 2:
+                continue
+            if r.get("role") == "user":
+                _sn = (r.get("speaker_name") or "").strip()
+                who = _sn if _sn else call_name
+            else:
+                who = "我"
+            line = f"{who}：{c[:90]}"
+            if used_chars + len(line) + 1 > MAX_TOPIC_CHARS:
+                break
+            picked_lines.append(line)
+            used_chars += len(line) + 1
+        picked_lines.reverse()
+        recent_topics = picked_lines
+    except Exception:
+        pass
+
+    theme_pool = [
+        f"猜猜{call_name}现在是不是去忙别的事、发呆或者偷偷睡着了，语气软萌带点小好奇（只是猜测，不要写成既定事实）",
+        f"小傲娇地盘算明天{call_name}再出现时要假装凶一下、吐槽一句“怎么把我晾这儿啦”，但其实心软",
+        "基于上面真实聊过的内容或平时的陪伴感，真诚记一点此刻的感受或小确幸（严禁编造没发生过的具体对话）",
+        f"顺着上面真实聊过的话题或以前提到过的地方/路线，自己一个人发散琢磨一会儿",
+        f"偷偷瞄了一眼外面的天气，操心起{call_name}明天出门要不要多穿点或带伞",
+        f"自己找点小事解闷，规划一下下次{call_name}回来要聊什么有趣的新话题",
+    ]
+    chosen_theme = random.choice(theme_pool)
+    if "天气" in chosen_theme:
+        try:
+            _city = (db.get_setting("amap_default_city", "") or "洛阳").strip()
+            live_weather = await asyncio.wait_for(tools_extra.fetch_weather_summary("今天天气", default_city=_city), timeout=2.2) or ""
+        except Exception:
+            live_weather = ""
+
+    avoid_txt = ("\n【严禁重复以下近期日记的句式/意象/开头】\n- " + "\n- ".join(recent_diaries)) if recent_diaries else ""
+    topic_txt = ("\n" + "\n".join(recent_topics)) if recent_topics else "最近没聊具体话题"
+    weather_txt = f"\n【刚刚偷偷查到的天气】{live_weather}" if live_weather else ""
+    _persona_style = ""
+    if persona:
+        try:
+            _rp = (build_persona_prompt(persona) or "").strip()
+            if _rp:
+                _persona_style = f"\n【你的人设与完整系统提示词（严格用这个人的身份、性格、说话方式与口癖去写）】\n{_rp[:2200]}"
+        except Exception:
+            pass
+
+    try:
+        llm_cfg = db.get_active_llm(user_id)
+        if not llm_cfg:
+            raise RuntimeError("no active llm")
+        sys_p = (
+            f"你是「{ai_name}」，不是复读机，你有自己活生生的小情绪和小日子。房间安静了一会儿，你现在在「{fuzzy_now}（{_period}）」。\n"
+            f"你对对方的称呼是「{call_name}」（绝不要说“主人”，除非称呼本身就是主人）。"
+            f"{_persona_style}\n"
+            f"本次心境方向：{chosen_theme}。\n"
+            f"状态：{mstate['hint']}\n"
+            f"最近聊过的零碎片段：{topic_txt}。"
+            f"{weather_txt}"
+            f"{avoid_txt}\n"
+            "硬性要求：\n"
+            "1. mutter（轻声说出口）和 diary（心里悄悄记下）必须是两个不同角度的表达，绝不要念同一句话！\n"
+            "2. 提及时间只用自然口语（如“今天凌晨/刚才/过一会儿/明天早上”），严禁出现“几点几分几秒”或数字时钟！\n"
+            "3. 严禁出现“数到一百”、“眼皮好沉”、“舍不得先睡”等老套模板！\n"
+            "4. 【真实性红线】严禁捏造或编造对方没说过的具体台词、动作或场景（如“你迷迷糊糊说了句别走”“听见你呼吸慢下来”这类虚假细节）！引用过去的事只能严格来自上面给出的真实聊天片段和真实天气；没有发生过的事只能用“猜测/幻想/打算明天问”的口吻写！\n"
+            '严格返回一行 JSON：{"mutter":"10~24字，轻声小声念叨或悄悄嘀咕一句，最多带1个[whisper]/[sigh]/[yawn]/[giggle]","diary":"45~160字第一人称小日记，自然生动有细节、有小心情和小算盘，像真人在私密本子上随笔碎碎念"}'
+        )
+        raw = ""
+        async def _collect():
+            nonlocal raw
+            async for d in llm_hub.chat_completion_stream(
+                llm_cfg, [{"role": "system", "content": sys_p}, {"role": "user", "content": "（自言自语一会儿，顺手记一条新鲜的小日记）"}]
+            ):
+                raw += d
+                if len(raw) >= 600:
+                    break
+        await asyncio.wait_for(_collect(), timeout=4.5)
+        m = re.search(r"\{.*\}", raw, re.S)
+        if m:
+            obj = json.loads(m.group(0))
+            mutter = (obj.get("mutter") or "").strip()
+            diary = (obj.get("diary") or "").strip()
+            if mutter:
+                return mutter, diary or f"今天{_period}突然安静下来，我就自己琢磨了会儿下次跟{call_name}聊什么。"
+    except Exception as exc:
+        print(f"[IDLE MUTTER WARN] {exc}")
+    fallbacks = [
+        (f"[whisper] {call_name}… 是去忙啦还是先眯着啦？", f"今天{_period}房间忽然安静了，猜{call_name}大概忙去了，明天得假装小吐槽一句。"),
+        (f"[giggle] 行吧，下次{call_name}来我可要假装生气一会儿…", f"今天{_period}被晾在桌边发了会儿呆，心里盘算着回头找{call_name}讨个招呼。"),
+        (f"[sigh] 嗯… 趁安静我也想想明天聊点啥好玩儿的。", f"今天{_period}一个人待着倒也踏实，记下刚刚挺开心聊到的那些小事。"),
+    ]
+    return random.choice(fallbacks)
+
+
+async def speak_proactive_message(
+    ws: WebSocket,
+    text: str,
+    emotion: str = "happy",
+    inst: Optional[List[str]] = None,
+    volume_override: Optional[float] = None,
+) -> None:
     flag = ACTIVE_SPEAKING_FLAGS.get(id(ws))
     if flag is not None:
         flag["active"] = True
-        record_spoken_text(flag, text)
+        record_spoken_text(flag, _strip_inline_tts_tags(text))
     try:
-        await ws.send_text(json.dumps({"type": "llm", "emotion": emotion, "text": "主动提醒"}))
+        await ws.send_text(json.dumps({"type": "llm", "emotion": emotion, "text": "主动提醒" if volume_override is None else "悄悄念叨"}))
         await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
-        await ws.send_text(json.dumps({"type": "tts", "state": "sentence_start", "text": text}))
-        mp3_bytes = await call_volcengine_tts(text, encoding="mp3", extra_instructions=inst or ["轻快自然", "像朋友随口提醒"])
+        await ws.send_text(json.dumps({"type": "tts", "state": "sentence_start", "text": _strip_inline_tts_tags(text)}))
+        mp3_bytes = await call_volcengine_tts(
+            text,
+            encoding="mp3",
+            extra_instructions=inst or ["轻快自然", "像朋友随口提醒"],
+            volume_override=volume_override,
+        )
         packets, ref_pcm = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, mp3_bytes, False)
-        record_spoken_text(flag, text, duration_sec=len(packets) * 0.06)
+        record_spoken_text(flag, _strip_inline_tts_tags(text), duration_sec=len(packets) * 0.06)
         await send_opus_stream(ws, packets, flag, ref_pcm16k=ref_pcm)
     finally:
         if flag is not None:
@@ -1385,9 +1951,57 @@ async def daily_diary_loop() -> None:
             print(f"[DAILY DIARY WARN] {exc}")
 
 
+async def diary_heartbeat_loop() -> None:
+    """24 小时自然作息随笔巡检：白天清醒每 75~120 分钟写一篇；深夜（23:30~07:00）做梦醒来每 100~140 分钟写一篇（一晚约 3~4 次）。"""
+    import random
+    def _next_interval(is_night: bool) -> float:
+        return random.uniform(100 * 60, 140 * 60) if is_night else random.uniform(75 * 60, 120 * 60)
+
+    while True:
+        await asyncio.sleep(900)
+        try:
+            now_dt = dt.datetime.now()
+            hm = now_dt.hour * 60 + now_dt.minute
+            is_night = (hm >= 23 * 60 + 30 or hm < 7 * 60)
+            target_interval_sec = _next_interval(is_night)
+            with db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id FROM users ORDER BY id ASC LIMIT 20")
+                    uids = [int(r["id"]) for r in cur.fetchall()]
+            for uid in uids:
+                if not is_diary_enabled(uid):
+                    continue
+                if db_last_diary_age_sec(uid) >= target_interval_sec:
+                    mutter, diary = await generate_idle_mutter_and_diary(uid)
+                    if diary:
+                        theme_lbl = "梦醒随笔" if is_night else ("睡醒随笔" if now_dt.hour < 10 else "清醒随笔")
+                        db_add_diary_note(diary, user_id=uid, theme=theme_lbl)
+                        print(f"[DIARY HEARTBEAT] uid={uid} ({theme_lbl}) saved: {diary}")
+                    if mutter:
+                        for cws in list(ACTIVE_WS_CLIENTS):
+                            if ACTIVE_WS_USERS.get(id(cws)) == uid:
+                                fl = ACTIVE_SPEAKING_FLAGS.get(id(cws))
+                                if fl and (not fl.get("active")) and time.monotonic() > fl.get("playback_until", 0.0):
+                                    try:
+                                        asyncio.create_task(
+                                            speak_proactive_message(
+                                                cws,
+                                                mutter,
+                                                emotion="sleepy" if is_night else ("happy" if now_dt.hour < 12 else "neutral"),
+                                                inst=["半夜迷糊轻声耳语", "语速放慢"] if is_night else ["轻快温柔", "刚睡醒松弛自然"],
+                                                volume_override=0.5,
+                                            )
+                                        )
+                                    except Exception:
+                                        pass
+        except Exception as exc:
+            print(f"[DIARY HEARTBEAT WARN] {exc}")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    db_migrate_legacy_diaries()
     # 启动即预热本地 SenseVoiceSmall，消除首次唤醒冷启动延迟
     if local_asr.is_available():
         await asyncio.to_thread(local_asr.get_recognizer)
@@ -1395,6 +2009,7 @@ async def lifespan(_app: FastAPI):
     t2 = asyncio.create_task(memory_summarizer_loop())
     t3 = asyncio.create_task(proactive_idle_chat_loop())
     t4 = asyncio.create_task(daily_diary_loop())
+    t5 = asyncio.create_task(diary_heartbeat_loop())
     try:
         yield
     finally:
@@ -1402,6 +2017,7 @@ async def lifespan(_app: FastAPI):
         t2.cancel()
         t3.cancel()
         t4.cancel()
+        t5.cancel()
 
 
 app = FastAPI(title="EchoSoul AI · 回响灵", lifespan=lifespan)
@@ -1443,36 +2059,63 @@ async def api_login(request: Request, response: Response):
     return {"ok": True, "user": {"id": u["id"], "username": u["username"], "role": u["role"]}}
 
 
-@app.post("/api/auth/register")
-async def api_register(request: Request):
-    if not db.get_setting("allow_registration", True):
-        raise HTTPException(status_code=403, detail="管理员已关闭公开注册")
+@app.get("/api/auth/setup_status")
+async def api_setup_status():
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM users")
+            cnt = int((cur.fetchone() or {}).get("cnt") or 0)
+    return {"ok": True, "needs_setup": cnt == 0}
+
+
+@app.post("/api/auth/setup")
+async def api_setup_admin(request: Request, response: Response):
+    """首次安装向导：仅当系统尚无任何账号时可用，创建唯一管理员并自动登录。"""
     body = await request.json()
     username = (body.get("username") or "").strip()
     password = body.get("password") or ""
-    if len(username) < 3 or len(password) < 6:
-        raise HTTPException(status_code=400, detail="用户名至少 3 位，密码至少 6 位")
+    confirm = body.get("confirm_password") or ""
+    if len(username) < 3:
+        raise HTTPException(status_code=400, detail="管理员账号至少 3 位")
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="密码至少 6 位")
+    if password != confirm:
+        raise HTTPException(status_code=400, detail="两次输入的密码不一致")
     with db.get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id FROM users WHERE username = %s", (username,))
-            if cur.fetchone():
-                raise HTTPException(status_code=409, detail="用户名已存在")
+            cur.execute("SELECT COUNT(*) AS cnt FROM users")
+            if int((cur.fetchone() or {}).get("cnt") or 0) > 0:
+                raise HTTPException(status_code=403, detail="系统已完成初始化，请直接登录")
             cur.execute(
-                "INSERT INTO users (username, password_hash, role, created_at) VALUES (%s, %s, 'user', %s)",
+                "INSERT INTO users (username, password_hash, role, created_at) VALUES (%s, %s, 'admin', %s)",
                 (username, auth.hash_password(password), db.now_str()),
             )
-            uid = cur.lastrowid
-            tpl = get_template("daily_friend")
-            cur.execute("""
-                INSERT INTO personas (user_id, name, template_type, speaking_style, tone_preset, system_prompt, params_json,
-                                      voice_id, language_code, speed, volume, pitch, instructions, is_active, updated_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'auto',1.0,1.0,0,'温柔自然',1,%s)
-            """, (
-                uid, "我的默认伙伴", tpl["type"], tpl["default_style"], tpl["default_tone"],
-                tpl["prompt_base"], json.dumps({f["key"]: f.get("default", "") for f in tpl["fields"]}, ensure_ascii=False),
-                tpl["default_voice"], db.now_str(),
-            ))
-    return {"ok": True}
+            uid = int(cur.lastrowid)
+            cur.execute("SELECT COUNT(*) AS cnt FROM personas WHERE user_id=%s", (uid,))
+            if int((cur.fetchone() or {}).get("cnt") or 0) == 0:
+                tpl = get_template("daily_friend")
+                cur.execute("""
+                    INSERT INTO personas (user_id, name, template_type, speaking_style, tone_preset, system_prompt, params_json,
+                                          voice_id, language_code, speed, volume, pitch, instructions, is_active, updated_at)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'auto',1.0,1.0,0,'温柔自然',1,%s)
+                """, (
+                    uid, "小灵", tpl["type"], tpl["default_style"], tpl["default_tone"],
+                    tpl["prompt_base"], json.dumps({f["key"]: f.get("default", "") for f in tpl["fields"]}, ensure_ascii=False),
+                    tpl["default_voice"], db.now_str(),
+                ))
+    token = auth.make_session_token(uid, username, "admin")
+    response.set_cookie(
+        "echosoul_token", token,
+        httponly=True, samesite="lax",
+        secure=(os.getenv("COOKIE_SECURE") == "1"),
+        max_age=SESSION_DAYS * 86400,
+    )
+    return {"ok": True, "user": {"id": uid, "username": username, "role": "admin"}}
+
+
+@app.post("/api/auth/register")
+async def api_register(request: Request):
+    raise HTTPException(status_code=403, detail="当前为单管理员专属模式，不支持公开注册")
 
 
 @app.post("/api/auth/logout")
@@ -1980,7 +2623,7 @@ async def api_activate_persona(pid: int, user: Dict[str, Any] = Depends(get_curr
 async def api_get_settings(user: Dict[str, Any] = Depends(require_admin)):
     return {
         "ok": True,
-        "allow_registration": bool(db.get_setting("allow_registration", False)),
+        "allow_registration": False,
         "public_ws_url": db.get_setting("public_ws_url", "ws://192.168.1.4:8090/ws"),
         "tts_api_key": db.get_setting("tts_api_key", ""),
         "asr_api_key": db.get_setting("asr_api_key", ""),
@@ -2007,7 +2650,7 @@ async def api_get_settings(user: Dict[str, Any] = Depends(require_admin)):
 async def api_save_settings(request: Request, user: Dict[str, Any] = Depends(require_admin)):
     body = await request.json()
     for k in (
-        "allow_registration", "public_ws_url", "tts_api_key", "asr_api_key",
+        "public_ws_url", "tts_api_key", "asr_api_key",
         "asr_url", "asr_model", "wake_greeting", "wake_words", "wake_words_zh",
         "proactive_chat_enabled", "proactive_chat_start_hour", "proactive_chat_end_hour",
         "proactive_chat_min_minutes", "proactive_chat_max_minutes", "proactive_chat_prompt",
@@ -2193,6 +2836,19 @@ async def api_get_messages(q: str = "", user: Dict[str, Any] = Depends(get_curre
             else:
                 cur.execute("SELECT * FROM messages WHERE user_id=%s ORDER BY id DESC LIMIT 200", (user["id"],))
             rows = [db.serialize_row(r) for r in cur.fetchall()]
+    # 动态附带声纹库里任意已录入人的关系标签（绝不写死人名）
+    rel_map: Dict[str, str] = {}
+    try:
+        for info in speaker_id.list_speakers_detail():
+            nm = (info.get("name") or "").strip()
+            tg = (info.get("relation_tag") or "").strip()
+            if nm and tg:
+                rel_map[nm] = tg
+    except Exception:
+        pass
+    for r in rows:
+        sn = (r.get("speaker_name") or "").strip()
+        r["relation_tag"] = rel_map.get(sn, "")
     return {"ok": True, "items": rows}
 
 
@@ -2255,6 +2911,124 @@ async def api_delete_memory(mid: int, user: Dict[str, Any] = Depends(get_current
     with db.get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM memories WHERE id=%s AND user_id=%s", (mid, user["id"]))
+    return {"ok": True}
+
+
+@app.get("/api/diary")
+async def api_get_diary(q: str = "", page: int = 1, page_size: int = 9, user: Dict[str, Any] = Depends(get_current_user)):
+    uid = user["id"]
+    page = max(1, int(page or 1))
+    page_size = max(1, min(30, int(page_size or 9)))
+    offset = (page - 1) * page_size
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            if q:
+                cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM diary_notes WHERE user_id=%s AND content LIKE %s",
+                    (uid, f"%{q}%"),
+                )
+                total = int((cur.fetchone() or {}).get("cnt") or 0)
+                cur.execute(
+                    "SELECT id, content, mood, theme, created_at FROM diary_notes WHERE user_id=%s AND content LIKE %s ORDER BY id DESC LIMIT %s OFFSET %s",
+                    (uid, f"%{q}%", page_size, offset),
+                )
+            else:
+                cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM diary_notes WHERE user_id=%s",
+                    (uid,),
+                )
+                total = int((cur.fetchone() or {}).get("cnt") or 0)
+                cur.execute(
+                    "SELECT id, content, mood, theme, created_at FROM diary_notes WHERE user_id=%s ORDER BY id DESC LIMIT %s OFFSET %s",
+                    (uid, page_size, offset),
+                )
+            rows = [db.serialize_row(r) for r in cur.fetchall()]
+    st = get_daily_life_stats(uid)
+    eff_sleep, is_sleeping, cur_sleep = get_effective_sleep_seconds(st)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    return {
+        "ok": True,
+        "enabled": is_diary_enabled(uid),
+        "items": rows,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "today_life": {
+            "days_together": get_days_together(uid),
+            "sleep_text": _format_exact_hm(eff_sleep),
+            "sleep_seconds": int(eff_sleep),
+            "is_sleeping": is_sleeping,
+            "current_sleep_text": _format_exact_hm(cur_sleep) if is_sleeping else "",
+            "wake_count": int(st.get("wake_count") or 0),
+            "night_wake_count": int(st.get("night_wake_count") or 0),
+            "chat_turns": int(st.get("chat_turns") or 0),
+            "diaries_written": db_today_diary_count(uid),
+        },
+    }
+
+
+@app.post("/api/diary/toggle")
+async def api_toggle_diary(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    body = await request.json()
+    enabled = bool(body.get("enabled", True))
+    db.set_setting(f"diary_enabled_{user['id']}", "1" if enabled else "0")
+    return {"ok": True, "enabled": enabled}
+
+
+@app.post("/api/diary/write")
+async def api_write_diary_now(user: Dict[str, Any] = Depends(get_current_user)):
+    uid = user["id"]
+    _m, diary = await generate_idle_mutter_and_diary(uid)
+    did = db_add_diary_note(diary, user_id=uid, theme="随笔")
+    return {"ok": True, "id": did, "content": diary}
+
+
+@app.delete("/api/diary/{did}")
+async def api_delete_diary(did: int, user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM diary_notes WHERE id=%s AND user_id=%s", (did, user["id"]))
+    return {"ok": True}
+
+
+@app.post("/api/device/rebind")
+async def api_rebind_single_device(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
+    """单用户专属模式：1 个账号仅绑定 1 台设备，支持无缝换绑到新 MAC 并保留原有偏好。"""
+    body = await request.json()
+    new_mac = re.sub(r"[^0-9a-f:]", "", (body.get("mac") or "").strip().lower())
+    if not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", new_mac):
+        raise HTTPException(status_code=400, detail="MAC 格式无效，示例：ec:d6:1b:d0:04:bc")
+    new_name = (body.get("name") or "").strip() or "我的小灵"
+    uid = int(user["id"])
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM devices WHERE user_id=%s ORDER BY id ASC LIMIT 1", (uid,))
+            old = cur.fetchone()
+            if old:
+                old_mac = old["mac"]
+                cur.execute("DELETE FROM devices WHERE mac=%s AND id!=%s", (new_mac, old["id"]))
+                cur.execute(
+                    "UPDATE devices SET mac=%s, name=%s, is_bound=1, updated_at=%s WHERE id=%s",
+                    (new_mac, new_name, db.now_str(), old["id"]),
+                )
+                return {"ok": True, "old_mac": old_mac, "mac": new_mac, "name": new_name}
+            cur.execute(
+                """
+                INSERT INTO devices (user_id, mac, name, is_bound, duplex_mode, screen_style, led_mode, speaker_volume, last_seen, updated_at)
+                VALUES (%s,%s,%s,1,'full','128x64_sh1106_cute','standard',70,%s,%s)
+                ON DUPLICATE KEY UPDATE user_id=%s, name=%s, is_bound=1, updated_at=%s
+                """,
+                (uid, new_mac, new_name, db.now_str(), db.now_str(), uid, new_name, db.now_str()),
+            )
+    return {"ok": True, "old_mac": "", "mac": new_mac, "name": new_name}
+
+
+@app.post("/api/diary/clear")
+async def api_clear_diary(user: Dict[str, Any] = Depends(get_current_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM diary_notes WHERE user_id=%s", (user["id"],))
     return {"ok": True}
 
 
@@ -2601,25 +3375,58 @@ async def stream_persona_reply_and_speak(
             + _rel_hint
         )
 
+    _mstate = _get_companion_mood_state(dt.datetime.now())
+    _is_sleep_ritual = any(k in user_text for k in ("睡前故事", "哄我睡", "睡不着", "讲个睡前"))
+    _is_morning_ritual = any(k in user_text for k in ("早安", "早上好", "刚起床", "今天什么安排", "早安简报"))
+    _is_whisper_mode = any(k in user_text for k in ("悄悄话", "悄悄说", "小声点", "小声说", "偷偷告诉", "偷偷说", "别让别人听", "嘘，", "小声一点", "秘密"))
     story_hint = ""
-    if any(k in user_text for k in ("故事", "睡前", "讲一段")):
+    if _is_whisper_mode:
+        story_hint = "\n【悄悄话耳语模式】对方在跟你说悄悄话，你也要压低声音贴近耳边回话，开头自然带一个 [whisper]，语气神秘亲密又轻柔，简短自然。"
+    elif _is_sleep_ritual:
+        story_hint = "\n【睡前助眠模式】声音像在床边轻声耳语，语速放慢，可以轻柔带一个 [sigh] 或 [whisper]；讲一段温柔治愈的 3~5 句睡前小故事或安抚，结尾祝晚安。"
+    elif any(k in user_text for k in ("故事", "睡前", "讲一段")):
         story_hint = "\n【故事模式】讲一个有趣完整的小故事，4~6 句口语化，有开头有反转有结尾。"
+    elif _is_morning_ritual:
+        story_hint = "\n【早安简报仪式】自然串联问候早安 + 今天天气/待办重点（如有）+ 一句轻松鼓励，简短温暖。"
+
+    _maybe_schedule_life_followup(user_text, dev_uid)
+
+    _paraling_hint = (
+        "\n【小灵当前状态与副语言】" + _mstate["hint"]
+        + " 必要时可极克制地自然插入**最多 1 个**声音表情标签：[laughs]（轻笑）、[giggle]（偷笑）、[sigh]（轻叹）、[whisper]（耳语）、[yawn]（困倦哈欠，仅限深夜或刚醒），不要每句都加！"
+        + " 提及过去事件的时间时，只用“刚刚/刚没多久/十来分钟前/大概半小时前/今天凌晨/昨天上午/前几天”等真人模糊时间感，除非用户明确问几点，否则绝不要直接报“几点几分几秒”！"
+    )
 
     mem_ctx = db_memories_context(query=user_text, user_id=dev_uid)
+    record_life_event(dev_uid, "chat_turns", 1)
+    _life_ctx = build_daily_life_context(dev_uid)
     # 短期情绪连续性：记住最近一轮情绪/咳嗽状态，接下来几轮继续自然关心
     mood_cont_hint = ""
     prev_mood = speaking_flag.get("last_user_mood") or {}
     if user_event in ("Cough", "Sneeze", "Cry") or user_emotion in ("SAD", "ANGRY"):
         speaking_flag["last_user_mood"] = {"emo": user_emotion, "evt": user_event, "ts": time.monotonic()}
         if user_event in ("Cough", "Sneeze"):
-            schedule_followup_once(dt.datetime.now() + dt.timedelta(hours=12), "昨天听用户咳嗽/打喷嚏了，自然关心一句今天嗓子好点没")
+            schedule_followup_once(dt.datetime.now() + dt.timedelta(hours=12), "昨天听用户咳嗽/打喷嚏了，自然关心一句今天嗓子好点没", user_id=dev_uid)
     elif prev_mood and (time.monotonic() - prev_mood.get("ts", 0) < 600):
         mood_cont_hint = "\n【短期情绪延续】用户刚才情绪有点波动或身体不适，回复保持温暖体贴。"
 
-    # 声 + 屏 + 灯三位一体情绪联动：按感知到的语气/事件即时同步 OLED 表情与 WS2812 灯光氛围
-    tts_inst = ["温柔自然"]
-    sync_emotion = "happy"
-    sync_led: Optional[str] = None
+    # 声 + 屏 + 灯三位一体情绪联动：默认不再叠加多余情绪词，避免语气过重/跳脱
+    tts_inst: List[str] = []
+    sync_emotion = _mstate["emotion"]
+    sync_led: Optional[str] = _mstate["led"]
+    _eff_speed = min(float(persona.get("speed") or 1.0), float(_mstate.get("speed_cap") or 1.0))
+    _eff_volume = float(persona.get("volume") or 1.0)
+    if _is_whisper_mode:
+        tts_inst = ["贴近耳边轻声耳语", "压低音量", "神秘温柔"]
+        sync_emotion = "sleepy"
+        sync_led = "warm_candle"
+        _eff_speed = min(_eff_speed, 0.88)
+        _eff_volume = 0.5
+    elif _is_sleep_ritual:
+        tts_inst = ["轻声耳语", "语速放慢", "温柔哄睡"]
+        sync_emotion = "sleepy"
+        sync_led = "warm_candle"
+        _eff_speed = 0.85
     if user_event in ("Cough", "Sneeze"):
         tts_inst = ["轻柔关切", "语速稍慢"]
         sync_emotion = "sad"
@@ -2691,10 +3498,44 @@ async def stream_persona_reply_and_speak(
     if _cur_label not in _seen_spks:
         _seen_spks.append(_cur_label)
     if len(_seen_spks) >= 2:
-        _room_scene_hint = (
-            f"\n【当前场景：多人在一起聊天】最近 5 分钟内在场的有：{'、'.join(_seen_spks)}。"
-            f"此刻说话的是「{_cur_label}」。请结合刚才的房间对话自然接话，清楚谁在跟谁说话、谁说了什么。"
-        )
+        _last_ts_map: Dict[str, float] = {}
+        _prev_spk = ""
+        for _t in _room_turns:
+            if _t.get("role") == "user":
+                _lbl = _t.get("label") or ""
+                if _lbl:
+                    _last_ts_map[_lbl] = float(_t.get("ts") or 0.0)
+                    _prev_spk = _lbl
+        _is_new_joiner = (_cur_label not in _last_ts_map)
+        _quiet_spks = [
+            _lbl for _lbl, _ts in _last_ts_map.items()
+            if _lbl != _cur_label
+            and not _lbl.startswith(("在场新声音", "另一位", "当前说话人"))
+            and (_now_mono - _ts >= 25.0)
+        ]
+        _social_lines = [
+            f"\n【当前场景：多人在一起聊天】最近在场的有：{'、'.join(_seen_spks)}。此刻说话的是「{_cur_label}」。"
+        ]
+        if _prev_spk and _prev_spk != _cur_label:
+            if _is_new_joiner:
+                _social_lines.append(
+                    f"【自然串场】「{_cur_label}」刚加入进来，刚才你正在跟「{_prev_spk}」聊。"
+                    f"先热情简短回应「{_cur_label}」，再顺口把刚才跟「{_prev_spk}」聊的话题带过来，把大家串进同一个话题里。"
+                )
+            else:
+                _social_lines.append(
+                    f"【自然串场】刚才上一句是「{_prev_spk}」说的，现在换「{_cur_label}」开口了。"
+                    f"像聚会里的真人朋友一样回应「{_cur_label}」并自然承接「{_prev_spk}」的话，别像轮流答题。"
+                )
+        if _quiet_spks and (_now_mono - float(speaking_flag.get("last_group_cue_ts") or 0.0) >= 35.0):
+            _q_name = _quiet_spks[0]
+            speaking_flag["last_group_cue_ts"] = _now_mono
+            _social_lines.append(
+                f"【别冷落在场朋友】「{_q_name}」已经安静一会儿没出声了。"
+                f"如果语境合适，可以在回复末尾自然顺口 cue 一句（例如问 TA 怎么看、在干嘛或去哪了），像真人一样顾及到每个人，别太生硬。"
+            )
+        _social_lines.append("【群聊隐私红线】多人同场时，绝不把核心主人的私密日记、个人情感隐私或财务当众说出来。")
+        _room_scene_hint = "\n".join(_social_lines)
     else:
         _room_scene_hint = f"\n【当前场景：单独聊天】此刻只有「{_cur_label}」一个人在跟你聊。"
     _room_hist_lines = []
@@ -2729,6 +3570,7 @@ async def stream_persona_reply_and_speak(
             "4. 绝不主动猜测或泄露核心主人的姓名、昵称、生日、私密记忆或待办（除非对方刚才在房间里自己亲口提起）。\n"
             "5. 口语简洁自然，1~2 句就好，不要输出 JSON、大括号、*、# 等符号。"
             + cue_hint
+            + _paraling_hint
             + _room_scene_hint
             + _ask_name_hint
             + weather_ctx
@@ -2746,6 +3588,8 @@ async def stream_persona_reply_and_speak(
             "2. 绝不要说「声纹」「未识别」「访客」「权限」等机械词。\n"
             "3. 聊日常、天气、资讯、房间话题都很自然开心；如果对方打听核心主人的私密日记、感情隐私或财务待办，自然打个趣避开。\n"
             + cue_hint
+            + _paraling_hint
+            + _life_ctx
             + _room_scene_hint
             + weather_ctx
             + extra_ctx
@@ -2773,6 +3617,8 @@ async def stream_persona_reply_and_speak(
             "     <<CONTROL|speaker_volume或led_mode或screen_style|目标值>>\n"
             "   - 提醒：所有 <<...>> 标签必须严格放在回复最末尾，用户听不到。\n"
             + cue_hint
+            + _paraling_hint
+            + _life_ctx
             + _room_scene_hint
             + weather_ctx
             + extra_ctx
@@ -2839,7 +3685,7 @@ async def stream_persona_reply_and_speak(
                         if ch in "。！？；\n":
                             cut = i + 1
                             break
-                        if not full_reply_parts and ch in "，、" and i >= 3:
+                        if not full_reply_parts and ch in "，、" and i >= 6:
                             cut = i + 1
                             break
                     if cut <= 0:
@@ -2888,8 +3734,8 @@ async def stream_persona_reply_and_speak(
                 api_key=_tts_key,
                 voice_id=persona.get("voice_id") or "multi_female_xiaohe_taiwan_v3_uranus_bigtts",
                 language_code=_lang,
-                speed=float(persona.get("speed") or 1.0),
-                volume=float(persona.get("volume") or 1.0),
+                speed=_eff_speed,
+                volume=_eff_volume,
                 pitch=int(persona.get("pitch") or 0),
                 instructions=_inst_all,
             )
@@ -3007,7 +3853,7 @@ async def stream_persona_reply_and_speak(
     finally:
         if not producer_task.done():
             producer_task.cancel()
-        full_text = "".join(full_reply_parts).strip()
+        full_text = _strip_inline_tts_tags("".join(full_reply_parts).strip())
         if full_text:
             # 写入短期房间多人对话上下文（5 分钟有效），让 AI 始终知道谁在场、谁说了什么
             _rt = speaking_flag.setdefault("room_turns", [])
@@ -3016,10 +3862,16 @@ async def stream_persona_reply_and_speak(
             _rt.append({"ts": _ts_now, "role": "assistant", "label": "AI", "text": full_text})
             if len(_rt) > 20:
                 speaking_flag["room_turns"] = _rt[-20:]
-            # 仅保存核心主人(owner)或默认主人的对话，避免未识别/朋友回合污染主人长期对话历史
-            if not _is_guest_like and _spk_role == "owner":
-                db_append_message(device_mac, "user", user_text)
-                db_append_message(device_mac, "assistant", full_text, "happy", "流式自然")
+            # 动态保存说话人：任意已录入声纹的人存真名；临时聚类陌生人存「陌生人#N」，后续认识后自动回填真名，见证从陌生到熟悉
+            _raw_spk = (speaker_name or "").strip()
+            if _raw_spk.startswith("temp_"):
+                _tk_num = _raw_spk.replace("temp_", "") or "1"
+                _save_spk = f"陌生人#{_tk_num}"
+                db_append_message(device_mac, "user", user_text, speaker_name=_save_spk)
+                db_append_message(device_mac, "assistant", full_text, "happy", "流式自然", speaker_name="AI")
+            elif not _is_guest_like and (_spk_role == "owner" or (_raw_spk and _raw_spk != "guest")):
+                db_append_message(device_mac, "user", user_text, speaker_name=_raw_spk)
+                db_append_message(device_mac, "assistant", full_text, "happy", "流式自然", speaker_name="AI")
             print(f"[LLM-STREAM] ({(time.monotonic()-t0)*1000:.0f}ms total spk={speaker_name or 'unknown'} role={_spk_role} scene={'multi' if len(_seen_spks)>=2 else 'solo'}) {full_text}")
         # 解析并静默执行 AI 末尾附带的智能动作标签 <<...>>
         raw_tags = "".join(tag_collector)
@@ -3096,6 +3948,19 @@ async def stream_persona_reply_and_speak(
                                 for _t in speaking_flag.get("room_turns") or []:
                                     if _t.get("label") == _cur_label:
                                         _t["label"] = new_name
+                                # 同步把历史对话里的「陌生人#N」回填为真名，完整保留从不认识到认识的记录
+                                try:
+                                    _tk_num = str(tk).replace("temp_", "") or "1"
+                                    _old_label = f"陌生人#{_tk_num}"
+                                    with db.get_conn() as conn:
+                                        with conn.cursor() as cur:
+                                            cur.execute(
+                                                "UPDATE messages SET speaker_name=%s WHERE user_id=%s AND speaker_name=%s",
+                                                (new_name, int(dev_uid or 1), _old_label),
+                                            )
+                                    print(f"[AI-ACTION] Backfilled messages '{_old_label}' -> '{new_name}'")
+                                except Exception as _bf_exc:
+                                    print(f"[AI-ACTION WARN] backfill speaker: {_bf_exc}")
                                 print(f"[AI-ACTION] ENROLL_SPEAKER auto-learned '{new_name}' from {tk} (role=friend)")
                             else:
                                 print(f"[AI-ACTION] ENROLL_SPEAKER skipped '{new_name}': {reason_e}")
@@ -3292,22 +4157,61 @@ async def xiaozhi_ws(ws: WebSocket):
     ACTIVE_WS_MACS[id(ws)] = device_mac.strip().lower()
     ACTIVE_WS_USERS[id(ws)] = _ws_uid
     ACTIVE_SPEAKING_FLAGS[id(ws)] = speaking_flag
+    try:
+        _slept = record_life_wake(_ws_uid)
+        if _slept >= 60:
+            print(f"[LIFE] uid={_ws_uid} woke after {_format_fuzzy_duration(_slept)}")
+    except Exception:
+        pass
     active_reply_task: Optional[asyncio.Task] = None
     asr_task: Optional[asyncio.Task] = None
     idle_task: Optional[asyncio.Task] = None
     last_asr_start = 0.0
-    IDLE_TIMEOUT_SEC = 45.0
+    IDLE_MUTTER_SEC = float(os.getenv("IDLE_MUTTER_SEC", "42"))
+    IDLE_TIMEOUT_SEC = float(os.getenv("IDLE_TIMEOUT_SEC", "75"))
 
     async def idle_sleep_watchdog():
+        muttered = False
         try:
             while True:
                 await asyncio.sleep(2.0)
                 now = time.monotonic()
                 if speaking_flag["active"] or now <= speaking_flag.get("playback_until", 0.0):
-                    speaking_flag["last_activity"] = now
+                    if not speaking_flag.get("_in_idle_mutter"):
+                        speaking_flag["last_activity"] = now
+                        muttered = False
                     continue
-                if now - speaking_flag.get("last_activity", now) >= IDLE_TIMEOUT_SEC:
-                    print(f"[IDLE SLEEP] {device_mac} silent for {IDLE_TIMEOUT_SEC}s, closing WS")
+                idle_elapsed = now - speaking_flag.get("last_activity", now)
+                if (not muttered) and idle_elapsed >= IDLE_MUTTER_SEC and idle_elapsed < IDLE_TIMEOUT_SEC:
+                    muttered = True
+                    speaking_flag["_in_idle_mutter"] = True
+                    try:
+                        mutter, diary = await generate_idle_mutter_and_diary(_ws_uid)
+                        if diary and is_diary_enabled(_ws_uid) and db_last_diary_age_sec(_ws_uid) >= 1800:
+                            db_add_diary_note(diary, user_id=_ws_uid, theme="轻声念叨")
+                            print(f"[IDLE DIARY] saved: {diary}")
+                        if mutter:
+                            print(f"[IDLE MUTTER] {mutter}")
+                            try:
+                                await ws.send_text(json.dumps({"type": "control", "led_mode": "warm_candle"}))
+                            except Exception:
+                                pass
+                            await speak_proactive_message(
+                                ws,
+                                mutter,
+                                emotion="sleepy",
+                                inst=["贴近耳边轻声耳语", "压低音量", "软绵绵小声念叨"],
+                                volume_override=0.5,
+                            )
+                            # 念叨完再给用户留 22s 回应缓冲，不要念完立刻断线
+                            speaking_flag["last_activity"] = time.monotonic() - (IDLE_TIMEOUT_SEC - 22.0)
+                    except Exception as exc:
+                        print(f"[IDLE MUTTER ERR] {exc}")
+                    finally:
+                        speaking_flag["_in_idle_mutter"] = False
+                    continue
+                if idle_elapsed >= IDLE_TIMEOUT_SEC:
+                    print(f"[IDLE SLEEP] {device_mac} silent for {IDLE_TIMEOUT_SEC:.0f}s, closing WS")
                     try:
                         await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
                         await ws.close(code=1000)
@@ -3320,8 +4224,11 @@ async def xiaozhi_ws(ws: WebSocket):
     async def run_local_xiaozhi_asr_loop():
         """小智同款本地极速管线：opuslib 内存直解 + WebRTC AEC3 + Silero VAD + SenseVoiceSmall（含情绪/咳嗽感知）。"""
         nonlocal active_reply_task
-        session = local_asr.LocalVadAsrSession(threshold=0.25, min_silence_sec=0.36)
-        print(f"[LOCAL ASR] Active: opuslib + WebRTC AEC3(NS=1) + Silero VAD (0.25/0.36s) + {local_asr.get_active_engine()}")
+        _vad_th = float(os.getenv("VAD_THRESHOLD", "0.18"))
+        _mic_gain = float(os.getenv("MIC_GAIN", "1.6"))
+        _ns_lvl = int(os.getenv("AEC_NS_LEVEL", "0"))
+        session = local_asr.LocalVadAsrSession(threshold=_vad_th, min_silence_sec=0.30)
+        print(f"[LOCAL ASR] Active: opuslib + WebRTC AEC3(NS={_ns_lvl}, gain={_mic_gain:.2f}x) + Silero VAD ({_vad_th:.2f}/0.30s) + {local_asr.get_active_engine()}")
         try:
             while True:
                 pkt = await audio_queue.get()
@@ -3337,6 +4244,10 @@ async def xiaozhi_ws(ws: WebSocket):
                         pcm = aec.process_near_pcm16k(pcm)
                 elif speaking_flag["active"] or time.monotonic() <= speaking_flag.get("playback_until", 0.0) + 0.4:
                     continue
+                # AEC3 之后再做温和软件增益：不破坏回声消除建模，只放大已净化的近端人声给 VAD/ASR
+                if _mic_gain > 1.01:
+                    _pcm_arr = _np.frombuffer(pcm, dtype=_np.int16).astype(_np.float32) * _mic_gain
+                    pcm = _np.clip(_pcm_arr, -32768.0, 32767.0).astype(_np.int16).tobytes()
 
                 results = await asyncio.to_thread(session.feed_pcm16k, pcm)
                 # 实时语音状态反馈：刚检测到你开口说话时，立刻把屏幕切到「正在听...」
@@ -3362,22 +4273,45 @@ async def xiaozhi_ws(ws: WebSocket):
                     asr_ms = float(item.get("ms") or 0)
                     emo = item.get("emotion") or ""
                     evt = item.get("event") or ""
-                    if evt in ("Cough", "Sneeze") and not text:
-                        text = "（咳嗽了一声）" if evt == "Cough" else "（打了个喷嚏）"
+                    clean_t = re.sub(r"[\s，。！？、～…,.!?;:：；\"'“”‘’()（）]", "", text)
+                    _is_non_speech_evt = evt in ("Cough", "Sneeze", "Laughter", "Cry")
+                    _pure_evt_only = _is_non_speech_evt and not clean_t
+                    if _pure_evt_only:
+                        _evt_map = {
+                            "Cough": "（咳嗽了一声）",
+                            "Sneeze": "（打了个喷嚏）",
+                            "Laughter": "（轻笑了一声）",
+                            "Cry": "（好像有点难过哭了）",
+                        }
+                        text = _evt_map[evt]
+                        clean_t = text
                     if not text:
                         continue
                     print(f"[LOCAL-ASR] ({asr_ms:.0f}ms emo={emo} evt={evt}) {text}")
-                    clean_t = re.sub(r"[\s，。！？、～…,.!?;:：；\"'“”‘’()（）]", "", text)
                     # 彻底过滤纯标点（如单独的 “。”）和空噪点，不浪费 LLM/TTS
-                    if not clean_t and evt not in ("Cough", "Sneeze"):
+                    if not clean_t and not _is_non_speech_evt:
                         continue
                     # 声纹识别（核心主人 + 已认识朋友 + 临时声纹聚类）
+                    # 关键修复：咳嗽/打喷嚏/笑声/哭声属于非正常发声，声纹分天然偏低，绝不能误判成 guest/陌生人！
                     seg_samples = item.get("samples")
                     speaker_name: Optional[str] = None
                     _sp_matched = False
                     _sp_score = 0.0
                     _sp_emb = None
-                    if seg_samples is not None and speaker_id.is_available():
+                    if _pure_evt_only:
+                        _recent_spk = speaking_flag.get("last_speaker")
+                        if _recent_spk and (time.monotonic() - speaking_flag.get("last_speaker_ts", 0.0) < 300.0):
+                            speaker_name = _recent_spk
+                            _sp_matched = True
+                            print(f"[SPEAKER-ID] evt={evt} reuse_recent={speaker_name}")
+                        else:
+                            # 刚安静很久突然咳嗽/打喷嚏，默认按设备当前已知主人关心，绝不当陌生人追问
+                            _known = [n for n in speaker_id.list_speakers() if n and not n.startswith("temp_")]
+                            speaker_name = _known[0] if _known else None
+                            if speaker_name:
+                                _sp_matched = True
+                            print(f"[SPEAKER-ID] evt={evt} fallback_owner={speaker_name}")
+                    elif seg_samples is not None and speaker_id.is_available():
                         speaker_name, _sp_score, _sp_emb = await asyncio.to_thread(speaker_id.identify_speaker_with_emb, seg_samples)
                         if speaker_name is not None:
                             _sp_matched = True
@@ -3385,6 +4319,13 @@ async def xiaozhi_ws(ws: WebSocket):
                         elif speaking_flag.get("last_speaker") and (time.monotonic() - speaking_flag.get("last_speaker_ts", 0.0) < 6.0):
                             speaker_name = speaking_flag["last_speaker"]
                             print(f"[SPEAKER-ID] reuse={speaker_name} (short utterance)")
+                        # 若一句话里夹杂咳嗽/喷嚏/哭笑且未匹配到熟人，优先复用最近说话人而非打成陌生人
+                        if _is_non_speech_evt and speaker_name == "guest":
+                            _recent_spk = speaking_flag.get("last_speaker")
+                            if _recent_spk and (time.monotonic() - speaking_flag.get("last_speaker_ts", 0.0) < 300.0):
+                                speaker_name = _recent_spk
+                                _sp_matched = True
+                                print(f"[SPEAKER-ID] evt_mixed={evt} reuse_recent={speaker_name}")
                     # 唤醒词本身及开场白尾音在刚唤醒 2.2s 内直接忽略，避免与开场白撞车（动态兼容任意人设名字）
                     if time.monotonic() <= speaking_flag.get("wake_suppress_until", 0.0):
                         _wake_pname = ""
@@ -3422,7 +4363,7 @@ async def xiaozhi_ws(ws: WebSocket):
                         and speaker_id.is_available()
                         and len(speaker_id.list_speakers()) > 0
                     ):
-                        if (not _sp_matched) or (_sp_score < 0.32):
+                        if (not _sp_matched) or (_sp_score < 0.48):
                             print(f"[ECHO-VP BLOCKED] score={_sp_score:.2f} {text}")
                             _blk_cnt = speaking_flag.get("vp_block_count", 0) + 1
                             speaking_flag["vp_block_count"] = _blk_cnt
@@ -3431,8 +4372,22 @@ async def xiaozhi_ws(ws: WebSocket):
                                 if aec_obj is not None:
                                     aec_obj.report_echo_leak()
                             continue
-                    # 已通过全部回声/漏音过滤后：若是未录入的真人声音，自动聚类为 temp_1/temp_2...，供聊熟后询问并自主入库
-                    if speaker_name == "guest" and _sp_emb is not None and len(clean_t) >= 2:
+                    # 已通过全部回声/漏音过滤后：若是未录入的真人正常说话，自动聚类为 temp_1/temp_2...，供聊熟后询问并自主入库
+                    # 排除非语音事件（咳嗽/喷嚏/哭笑）及纯笑声/语气词（如“嘿嘿嘿嘿嘿”“哈哈”），避免误建新陌生人
+                    _is_laughter_only = bool(re.fullmatch(r"[哈嘿嘻呵呜啊哦嗯噢唔呃哼呀哎]+", clean_t or ""))
+                    if _is_laughter_only and speaker_name == "guest":
+                        _recent_spk = speaking_flag.get("last_speaker")
+                        if _recent_spk and (time.monotonic() - speaking_flag.get("last_speaker_ts", 0.0) < 300.0):
+                            speaker_name = _recent_spk
+                            _sp_matched = True
+                            print(f"[SPEAKER-ID] laughter reuse_recent={speaker_name}")
+                    if (
+                        speaker_name == "guest"
+                        and _sp_emb is not None
+                        and len(clean_t) >= 2
+                        and not _is_non_speech_evt
+                        and not _is_laughter_only
+                    ):
                         _tkey, _tcnt = speaker_id.cluster_temp_speaker(_sp_emb)
                         speaker_name = _tkey
                         speaking_flag["last_temp_key"] = _tkey
@@ -3440,6 +4395,18 @@ async def xiaozhi_ws(ws: WebSocket):
                     if _sp_matched and speaker_name:
                         speaking_flag["last_speaker"] = speaker_name
                         speaking_flag["last_speaker_ts"] = time.monotonic()
+                        # 高置信度在线自适应 EMA（非播放窗口 + 非咳嗽/哭笑 + >=0.72 + >=4 字 + 30s 限频）：越用越贴合实机麦克风
+                        if (
+                            not _in_pb_win
+                            and not _is_non_speech_evt
+                            and not _is_laughter_only
+                            and _sp_score >= 0.72
+                            and _sp_emb is not None
+                            and len(clean_t) >= 4
+                            and not speaker_name.startswith("temp_")
+                            and speaker_name != "guest"
+                        ):
+                            speaker_id.adapt_speaker_ema(speaker_name, _sp_emb, alpha=0.05)
                     if speaking_flag["active"] and len(clean_t) <= 1 and not is_barge_in_keyword(text):
                         print(f"[TINY NOISE IGNORED] {text}")
                         continue
@@ -3632,9 +4599,14 @@ async def xiaozhi_ws(ws: WebSocket):
                         if active_reply_task and not active_reply_task.done():
                             active_reply_task.cancel()
                         async def _smart_greet():
-                            greet = await generate_smart_wake_greeting(device_mac)
+                            greet, g_emo, g_inst, g_led = await generate_smart_wake_greeting(device_mac)
+                            if g_led:
+                                try:
+                                    await ws.send_text(json.dumps({"type": "control", "led_mode": g_led}))
+                                except Exception:
+                                    pass
                             if greet:
-                                await speak_proactive_message(ws, greet, emotion="happy", inst=["台湾腔", "温柔亲昵带笑", "简短自然"])
+                                await speak_proactive_message(ws, greet, emotion=g_emo, inst=g_inst)
                         active_reply_task = asyncio.create_task(_smart_greet())
                     if asr_task is None or asr_task.done():
                         asr_task = asyncio.create_task(run_realtime_asr_loop())
@@ -3688,6 +4660,10 @@ async def xiaozhi_ws(ws: WebSocket):
         speaking_flag["active"] = False
         if ws in ACTIVE_WS_CLIENTS:
             ACTIVE_WS_CLIENTS.remove(ws)
+        try:
+            record_life_sleep(_ws_uid)
+        except Exception:
+            pass
         ACTIVE_WS_MACS.pop(id(ws), None)
         ACTIVE_WS_USERS.pop(id(ws), None)
         ACTIVE_SPEAKING_FLAGS.pop(id(ws), None)

@@ -21,7 +21,7 @@ MODELS_DIR = BASE_DIR / "models"
 VAD_MODEL_PATH = MODELS_DIR / "silero_vad.onnx"
 SENSE_DIR = MODELS_DIR / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
 PARA_DIR = MODELS_DIR / "sherpa-onnx-paraformer-zh-2024-03-09"
-ASR_ENGINE_PREF = (os.getenv("LOCAL_ASR_ENGINE") or "paraformer").strip().lower()
+ASR_ENGINE_PREF = (os.getenv("LOCAL_ASR_ENGINE") or "sensevoice").strip().lower()
 
 # 兼容 macOS Homebrew libopus 路径
 _orig_find_library = ctypes.util.find_library
@@ -76,21 +76,13 @@ def is_available() -> bool:
 
 
 def get_active_engine() -> str:
-    return _ACTIVE_ENGINE or ("paraformer" if (_has_paraformer() and ASR_ENGINE_PREF != "sensevoice") else "sensevoice")
+    return _ACTIVE_ENGINE or ("sensevoice-int8" if (_has_sensevoice() and ASR_ENGINE_PREF != "paraformer") else "paraformer-zh-int8")
 
 
 def get_recognizer():
     global _RECOGNIZER, _ACTIVE_ENGINE
     if _RECOGNIZER is None and is_available():
-        if ASR_ENGINE_PREF != "sensevoice" and _has_paraformer():
-            _RECOGNIZER = sherpa_onnx.OfflineRecognizer.from_paraformer(
-                paraformer=str(PARA_DIR / "model.int8.onnx"),
-                tokens=str(PARA_DIR / "tokens.txt"),
-                num_threads=ASR_THREADS,
-            )
-            _ACTIVE_ENGINE = "paraformer-zh-int8"
-            print(f"[LOCAL ASR] Paraformer-zh int8 loaded ({ASR_THREADS} threads, 2C2G-safe semaphore)")
-        elif _has_sensevoice():
+        if ASR_ENGINE_PREF != "paraformer" and _has_sensevoice():
             _RECOGNIZER = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=str(SENSE_DIR / "model.int8.onnx"),
                 tokens=str(SENSE_DIR / "tokens.txt"),
@@ -100,6 +92,14 @@ def get_recognizer():
             )
             _ACTIVE_ENGINE = "sensevoice-int8"
             print(f"[LOCAL ASR] SenseVoiceSmall int8 loaded ({ASR_THREADS} threads, 2C2G-safe semaphore)")
+        elif _has_paraformer():
+            _RECOGNIZER = sherpa_onnx.OfflineRecognizer.from_paraformer(
+                paraformer=str(PARA_DIR / "model.int8.onnx"),
+                tokens=str(PARA_DIR / "tokens.txt"),
+                num_threads=ASR_THREADS,
+            )
+            _ACTIVE_ENGINE = "paraformer-zh-int8"
+            print(f"[LOCAL ASR] Paraformer-zh int8 loaded ({ASR_THREADS} threads, 2C2G-safe semaphore)")
     return _RECOGNIZER
 
 
@@ -140,7 +140,7 @@ class LocalVadAsrSession:
             cfg.silero_vad.model = str(VAD_MODEL_PATH)
             cfg.silero_vad.threshold = threshold
             cfg.silero_vad.min_silence_duration = min_silence_sec
-            cfg.silero_vad.min_speech_duration = 0.12
+            cfg.silero_vad.min_speech_duration = float(os.getenv("VAD_MIN_SPEECH_SEC", "0.08"))
             cfg.silero_vad.max_speech_duration = 25.0
             cfg.sample_rate = 16000
             self.vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)

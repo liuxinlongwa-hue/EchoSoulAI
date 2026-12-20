@@ -211,6 +211,26 @@
   </style>
 </head>
 <body>
+  <!-- 首次安装初始化向导（仅无管理员时显示） -->
+  <div id="setup-screen" style="display:none;min-height:100vh;align-items:center;justify-content:center;padding:24px;background:var(--bg);">
+    <div class="login-box">
+      <div class="logo-row">
+        <div class="logo-mark">E</div>
+        <div>
+          <div class="brand">EchoSoul AI</div>
+          <div class="brand-sub">首次启动 · 设置你的管理员账号</div>
+        </div>
+      </div>
+      <div style="margin-top:20px;display:flex;flex-direction:column;gap:12px;">
+        <label>管理员账号 <input id="setup-user" value="admin" placeholder="至少 3 位字符" /></label>
+        <label>登录密码 <input id="setup-pass" type="password" placeholder="至少 6 位字符" /></label>
+        <label>确认密码 <input id="setup-pass2" type="password" placeholder="再次输入密码" onkeydown="if(event.key==='Enter')doSetupAdmin()" /></label>
+        <div id="setup-msg" class="toast err"></div>
+        <button class="btn" style="width:100%;padding:10px;" onclick="doSetupAdmin()">创建管理员并进入</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 登录页 -->
   <div id="login-screen">
     <div class="login-box">
@@ -218,15 +238,14 @@
         <div class="logo-mark">E</div>
         <div>
           <div class="brand">EchoSoul AI</div>
-          <div class="brand-sub">开源 ESP32 语音终端管理平台</div>
+          <div class="brand-sub">你的专属桌面 AI 陪伴</div>
         </div>
       </div>
       <div style="margin-top:24px;display:flex;flex-direction:column;gap:14px;">
-        <label>用户名 <input id="login-user" value="admin" placeholder="请输入用户名" /></label>
+        <label>管理员账号 <input id="login-user" value="admin" placeholder="请输入账号" /></label>
         <label>密码 <input id="login-pass" type="password" placeholder="请输入密码" onkeydown="if(event.key==='Enter')doLogin()" /></label>
         <div id="login-msg" class="toast err"></div>
-        <button class="btn" style="width:100%;padding:10px;" onclick="doLogin()">登录控制台</button>
-        <button class="btn secondary" style="width:100%;" onclick="doRegister()">注册新账号</button>
+        <button class="btn" style="width:100%;padding:10px;" onclick="doLogin()">进入我的小灵</button>
       </div>
     </div>
   </div>
@@ -244,16 +263,32 @@
             </div>
           </div>
         </div>
-        <div class="nav-group-title">控制台</div>
-        <div class="nav-item active" data-tab="overview" onclick="switchTab('overview', this)">◉ 工作台</div>
-        <div class="nav-item" data-tab="devices" onclick="switchTab('devices', this)">▣ 设备管理</div>
-        <div class="nav-group-title">智能配置</div>
-        <div class="nav-item" data-tab="persona" onclick="switchTab('persona', this)">✦ 角色与语音</div>
-        <div class="nav-item" data-tab="models" onclick="switchTab('models', this)">◈ 模型中心</div>
-        <div class="nav-group-title">数据与运维</div>
-        <div class="nav-item" data-tab="data" onclick="switchTab('data', this)">☰ 对话与记忆</div>
-        <div class="nav-item" data-tab="reminders" onclick="switchTab('reminders', this)">◷ 定时提醒</div>
-        <div class="nav-item" data-tab="security" onclick="switchTab('security', this)">⛨ 系统与安全</div>
+        <div class="nav-group-title">陪伴</div>
+        <div class="nav-item active" data-tab="overview" onclick="switchTab('overview', this)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"/></svg>
+          <span>主页</span>
+        </div>
+        <div class="nav-item" data-tab="diary" onclick="switchTab('diary', this)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span>小本本</span>
+        </div>
+        <div class="nav-item" data-tab="data" onclick="switchTab('data', this)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>记忆与对话</span>
+        </div>
+        <div class="nav-item" data-tab="reminders" onclick="switchTab('reminders', this)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+          <span>定时提醒</span>
+        </div>
+        <div class="nav-group-title">个性化</div>
+        <div class="nav-item" data-tab="persona" onclick="switchTab('persona', this)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+          <span>角色与声纹</span>
+        </div>
+        <div class="nav-item" data-tab="models" onclick="switchSettingsSub('models', this)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+          <span>系统设置</span>
+        </div>
       </aside>
 
       <div class="content-wrap">
@@ -269,31 +304,103 @@
         </div>
 
         <main>
-          <!-- Tab 1: 工作台 -->
+          <!-- 系统设置子导航（仅在 models / security 时显示） -->
+          <div id="settings-subbar" style="display:none;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
+            <button class="pill" data-sub="models" onclick="switchSettingsSub('models')">AI 与模型</button>
+            <button class="pill" data-sub="security" onclick="switchSettingsSub('security')">硬件与安全</button>
+          </div>
+
+          <!-- Tab 1: 主页（温馨陪伴大屏） -->
           <div id="tab-overview" class="tab-page active">
-            <div class="grid-4" style="margin-bottom:16px;">
-              <div class="card stat-card"><div class="lbl">在线设备</div><div class="num" id="st-online">0 / 0</div></div>
-              <div class="card stat-card"><div class="lbl">当前主模型</div><div class="num" id="st-llm" style="font-size:16px;margin-top:10px;">-</div></div>
-              <div class="card stat-card"><div class="lbl">对话记录</div><div class="num" id="st-msg">0</div></div>
-              <div class="card stat-card"><div class="lbl">长期记忆</div><div class="num" id="st-mem">0</div></div>
+            <div class="card" style="background:linear-gradient(125deg,#fffaf0 0%,#f7efe2 55%,#eef3fb 100%);border:1px solid #eadcc6;margin-bottom:14px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+                <div>
+                  <div id="home-greeting" style="font-size:20px;font-weight:700;color:#4a3b2c;letter-spacing:-0.2px;">欢迎回来</div>
+                  <div id="home-subtitle" style="font-size:13px;color:#826e58;margin-top:4px;">你的专属小灵正安安静静陪在桌边</div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  <span id="home-status-pill" style="display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;background:#fff;border:1px solid #e6dbc5;font-size:12px;color:#5a4632;">离线休息中</span>
+                  <button class="btn sm" style="background:#b86b3a;border-color:#b86b3a;" onclick="writeDiaryNow().then(()=>loadDashboard())">写一篇随笔</button>
+                  <button class="btn secondary sm" onclick="loadDashboard()">刷新</button>
+                </div>
+              </div>
             </div>
 
-            <div class="card">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:14px;">
+              <div class="card stat-card" style="background:linear-gradient(135deg,#fff8ee,#f7efe0);border:1px solid #e9dcc6;">
+                <div class="lbl" style="color:#8c7356;">相伴天数</div>
+                <div class="num" id="hm-days" style="color:#5a432b;">第 1 天</div>
+              </div>
+              <div class="card stat-card" style="background:linear-gradient(135deg,#f3f7ff,#e9effd);border:1px solid #d7e1f7;">
+                <div class="lbl" style="color:#5b6f94;">今日累计睡眠</div>
+                <div class="num" id="hm-sleep" style="font-size:20px;color:#2f446b;">还没怎么睡</div>
+              </div>
+              <div class="card stat-card" style="background:linear-gradient(135deg,#fff5f3,#fbeae6);border:1px solid #f0d7d1;">
+                <div class="lbl" style="color:#94665c;">今日被叫醒</div>
+                <div class="num" id="hm-wake" style="font-size:22px;color:#6e3f35;">0 次</div>
+                <div id="hm-night-wake" style="font-size:11px;color:#a07268;margin-top:2px;">其中深夜 0 次</div>
+              </div>
+              <div class="card stat-card" style="background:linear-gradient(135deg,#f4fbf6,#e8f5ec);border:1px solid #d2e8d9;">
+                <div class="lbl" style="color:#567d64;">今日对话</div>
+                <div class="num" id="hm-chats" style="color:#2f593e;">0 句</div>
+              </div>
+              <div class="card stat-card" style="background:linear-gradient(135deg,#fbf5ff,#f2e8fa);border:1px solid #e3d3f0;">
+                <div class="lbl" style="color:#7c5e94;">今日随笔</div>
+                <div class="num" id="hm-diaries" style="color:#4e3466;">0 篇</div>
+              </div>
+            </div>
+
+            <div class="card" style="background:#fdfaf2;border:1px solid #e8dcc8;margin-bottom:14px;">
               <div class="card-header">
                 <div>
-                  <h3 class="card-title">设备概览</h3>
-                  <div class="card-desc">支持多台 ESP32 终端集中管理，点击「配置」弹窗修改参数</div>
+                  <h3 class="card-title" style="color:#4e3e2d;">小灵最近写下的随笔</h3>
+                  <div class="card-desc" style="color:#8a7760;">安静下来的日子里，她在小本本上悄悄记下这些小事</div>
                 </div>
-                <button class="btn secondary sm" onclick="loadDashboard()">刷新状态</button>
+                <button class="btn secondary sm" onclick="switchTab('diary')">翻看全部 →</button>
               </div>
-              <div class="table-wrap" id="overview-devices-table"></div>
+              <div id="home-diary-preview" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;"></div>
+            </div>
+
+            <div class="card" style="margin-bottom:14px;">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">专属设备与快捷调节</h3>
+                  <div class="card-desc" id="home-dev-meta">单设备专属绑定 · 调整后约 10 秒同步到设备</div>
+                </div>
+                <div style="display:flex;gap:8px;">
+                  <button class="btn secondary sm" onclick="if(DEVICES[0]) openDevModal(DEVICES[0].id)">高级设置</button>
+                  <button class="btn secondary sm" onclick="switchSettingsSub('security')">换绑设备</button>
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;align-items:end;">
+                <label style="flex-direction:column;">
+                  <span>喇叭音量：<strong id="hq-vol-val" style="color:var(--text);">70%</strong></span>
+                  <input id="hq-vol" type="range" min="0" max="100" value="70" oninput="document.getElementById('hq-vol-val').textContent=this.value+'%'" style="padding:0;accent-color:#b86b3a;cursor:pointer;" />
+                </label>
+                <label>灯效氛围
+                  <select id="hq-led"></select>
+                </label>
+                <label>屏幕样式
+                  <select id="hq-screen"></select>
+                </label>
+                <div>
+                  <button class="btn sm" style="width:100%;" onclick="saveHomeQuickDevice()">保存并同步</button>
+                </div>
+              </div>
+              <div class="table-wrap" id="overview-devices-table" style="display:none;"></div>
+              <div style="display:none;">
+                <span id="st-online">0 / 0</span>
+                <span id="st-llm">-</span>
+                <span id="st-msg">0</span>
+                <span id="st-mem">0</span>
+              </div>
             </div>
 
             <div class="card">
               <div class="card-header">
                 <div>
                   <h3 class="card-title">快速对话测试</h3>
-                  <div class="card-desc">使用当前激活的角色、模型与语音配置进行测试</div>
+                  <div class="card-desc">直接发一句话，实时体验当前角色与语音</div>
                 </div>
               </div>
               <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
@@ -568,6 +675,55 @@
             </div>
           </div>
 
+          <!-- Tab: 小灵的小本本（独立大屏 + 卡片网格 + 分页） -->
+          <div id="tab-diary" class="tab-page">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:14px;">
+              <div class="card stat-card" style="background:linear-gradient(135deg,#fff8ee,#f7efe0);border:1px solid #e9dcc6;">
+                <div class="lbl" style="color:#8c7356;">相伴天数</div>
+                <div class="num" id="dl-days" style="color:#5a432b;">第 1 天</div>
+              </div>
+              <div class="card stat-card" style="background:linear-gradient(135deg,#f3f7ff,#e9effd);border:1px solid #d7e1f7;">
+                <div class="lbl" style="color:#5b6f94;">今日累计睡眠</div>
+                <div class="num" id="dl-sleep" style="font-size:20px;color:#2f446b;">还没怎么睡</div>
+              </div>
+              <div class="card stat-card" style="background:linear-gradient(135deg,#fff5f3,#fbeae6);border:1px solid #f0d7d1;">
+                <div class="lbl" style="color:#94665c;">今日被叫醒</div>
+                <div class="num" id="dl-wake" style="font-size:22px;color:#6e3f35;">0 次</div>
+                <div id="dl-night-wake" style="font-size:11px;color:#a07268;margin-top:2px;">其中深夜 0 次</div>
+              </div>
+              <div class="card stat-card" style="background:linear-gradient(135deg,#f4fbf6,#e8f5ec);border:1px solid #d2e8d9;">
+                <div class="lbl" style="color:#567d64;">今日对话</div>
+                <div class="num" id="dl-chats" style="color:#2f593e;">0</div>
+              </div>
+              <div class="card stat-card" style="background:linear-gradient(135deg,#fbf5ff,#f2e8fa);border:1px solid #e3d3f0;">
+                <div class="lbl" style="color:#7c5e94;">今日随笔</div>
+                <div class="num" id="dl-diaries" style="color:#4e3466;">0</div>
+              </div>
+            </div>
+
+            <div class="card" style="background:#fdfaf2;border:1px solid #e8dcc8;">
+              <div class="card-header" style="flex-wrap:wrap;gap:12px;">
+                <div>
+                  <h3 class="card-title" style="color:#4e3e2d;display:flex;align-items:center;gap:7px;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg> 小灵的小本本</h3>
+                  <div class="card-desc" style="color:#8a7760;">独立于长期记忆库，24 小时自然醒来写随笔（白天清醒 · 深夜梦醒）；关闭后不再自动写或引用</div>
+                </div>
+                <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                  <label style="display:inline-flex !important;flex-direction:row !important;align-items:center !important;gap:8px;padding:6px 14px;border-radius:999px;background:#f2eadb;border:1px solid #dfd2ba;font-size:13px;font-weight:500;color:#5a4632;cursor:pointer;white-space:nowrap;flex:none;line-height:1;">
+                    <input type="checkbox" id="diary-enabled-toggle" style="width:15px !important;min-width:15px;height:15px;margin:0;flex:none;display:inline-block;accent-color:#b86b3a;" onchange="toggleDiaryEnabled(this.checked)" />
+                    <span style="white-space:nowrap;display:inline-block;">启用小本本</span>
+                  </label>
+                  <button class="btn sm" style="background:#b86b3a;border-color:#b86b3a;" onclick="writeDiaryNow()">现在写一篇</button>
+                  <input id="diary-search" placeholder="搜索随笔…" style="width:150px;padding:6px 10px;" oninput="loadDiary(1)" />
+                  <button class="btn danger" onclick="clearAllDiary()">清空</button>
+                </div>
+              </div>
+
+              <div id="diary-list" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px;min-height:180px;"></div>
+
+              <div id="diary-pager" style="display:flex;justify-content:center;align-items:center;gap:12px;margin-top:16px;font-size:13px;color:#7a6855;"></div>
+            </div>
+          </div>
+
           <!-- Tab 6: 定时提醒 -->
           <div id="tab-reminders" class="tab-page">
             <div class="card">
@@ -586,16 +742,57 @@
             </div>
           </div>
 
-          <!-- Tab 7: 系统与安全 -->
+          <!-- Tab 7: 硬件与安全（单管理员 · 单设备换绑） -->
           <div id="tab-security" class="tab-page">
+            <div class="card" style="margin-bottom:14px;">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">设备接入与配对地址</h3>
+                  <div class="card-desc">刷机或配网时填这组地址，设备首次启动会自动拉取配置并连上你的小灵</div>
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;">
+                <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+                  <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">WebSocket 语音地址（WS）</div>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <code id="sec-ws-url" style="flex:1;font-size:12px;word-break:break-all;">-</code>
+                    <button class="btn secondary sm" onclick="copyTextById('sec-ws-url')">复制</button>
+                  </div>
+                </div>
+                <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+                  <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">OTA 配置/配对地址</div>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <code id="sec-ota-url" style="flex:1;font-size:12px;word-break:break-all;">-</code>
+                    <button class="btn secondary sm" onclick="copyTextById('sec-ota-url')">复制</button>
+                  </div>
+                </div>
+                <div style="background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+                  <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">后台管理地址</div>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <code id="sec-base-url" style="flex:1;font-size:12px;word-break:break-all;">-</code>
+                    <button class="btn secondary sm" onclick="copyTextById('sec-base-url')">复制</button>
+                  </div>
+                </div>
+              </div>
+              <div style="margin-top:10px;font-size:12px;color:var(--muted);line-height:1.6;">
+                极简配对流程：① 给 ESP32 写入上面的 <strong>OTA 地址</strong> → ② 设备连上 Wi-Fi 后自动上报 MAC 并请求 <code>/ota/</code> 下发最新 <strong>WS 地址</strong> → ③ 把设备 MAC 填入下方「换绑设备」即可完成绑定（1 账号 · 1 设备）。
+              </div>
+            </div>
             <div class="grid-2">
               <div class="card">
-                <div class="card-header"><h3 class="card-title">注册与访问策略</h3></div>
-                <label style="flex-direction:row;align-items:center;gap:8px;">
-                  <input id="set-allow-reg" type="checkbox" style="width:16px;height:16px;" />
-                  <span>允许公开注册新账号（公网部署建议保持关闭）</span>
-                </label>
-                <div style="margin-top:14px;"><button class="btn sm" onclick="saveGlobalSettings()">保存策略</button></div>
+                <div class="card-header">
+                  <div>
+                    <h3 class="card-title">专属设备绑定（1 账号 · 1 设备）</h3>
+                    <div class="card-desc">本平台为单管理员专属模式，不支持公开注册与多账号；如需更换硬件可直接换绑</div>
+                  </div>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:10px;">
+                  <div style="font-size:12px;color:var(--muted);">当前绑定 MAC：<span id="rebind-cur-mac" class="badge">-</span></div>
+                  <label>新设备名称 <input id="rebind-name" placeholder="例如：我的小灵" /></label>
+                  <label>新设备 MAC <input id="rebind-mac" placeholder="ec:d6:1b:d0:04:bc" /></label>
+                  <button class="btn sm" onclick="rebindSingleDevice()">换绑设备</button>
+                </div>
+                <input id="set-allow-reg" type="checkbox" style="display:none;" />
               </div>
               <div class="card">
                 <div class="card-header"><h3 class="card-title">修改管理员密码</h3></div>
@@ -696,31 +893,68 @@
     }
     async function doLogout() { await fetch('/api/auth/logout', { method: 'POST' }); showLogin(); }
 
+    function switchSettingsSub(sub, navEl) {
+      switchTab(sub, navEl || document.querySelector('.nav-item[data-tab="models"]'));
+    }
     function switchTab(id, el) {
+      if (id === 'devices') id = 'security';
       document.querySelectorAll('.tab-page').forEach(p => p.classList.remove('active'));
       document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
       const page = document.getElementById('tab-' + id);
       if (!page) return;
       page.classList.add('active');
-      const navEl = el || document.querySelector(`.nav-item[data-tab="${id}"]`);
+      const isSettings = (id === 'models' || id === 'security');
+      const subbar = document.getElementById('settings-subbar');
+      if (subbar) {
+        subbar.style.display = isSettings ? 'flex' : 'none';
+        subbar.querySelectorAll('.pill').forEach(b => b.classList.toggle('active', b.getAttribute('data-sub') === id));
+      }
+      const navTargetId = isSettings ? 'models' : id;
+      const navEl = el || document.querySelector(`.nav-item[data-tab="${navTargetId}"]`);
       if (navEl) {
         navEl.classList.add('active');
-        document.getElementById('top-title').textContent = navEl.textContent.replace(/^.\s/, '');
+        const txt = navEl.querySelector('span') ? navEl.querySelector('span').textContent : navEl.textContent.trim();
+        document.getElementById('top-title').textContent = isSettings ? '系统设置' : txt;
       }
       try { localStorage.setItem('echosoul_tab', id); } catch {}
       if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
       if (id === 'overview') loadDashboard();
-      if (id === 'devices') loadDevicesPage();
       if (id === 'persona') { loadPersonas(); loadSpeakers(); }
       if (id === 'models') { loadLLMs(); loadSettings(); }
       if (id === 'data') { loadMemories(); loadMessages(); }
+      if (id === 'diary') loadDiary(1);
       if (id === 'reminders') loadReminders();
-      if (id === 'security') loadSettings();
+      if (id === 'security') { loadSettings(); loadDashboard(); }
     }
 
     function fillSelect(id, opts) { document.getElementById(id).innerHTML = opts.map(o => `<option value="${o.v}">${o.t}</option>`).join(''); }
 
+    function showSetup() {
+      document.getElementById('login-screen').style.display = 'none';
+      document.getElementById('app-shell').style.display = 'none';
+      document.getElementById('setup-screen').style.display = 'flex';
+    }
+    async function doSetupAdmin() {
+      const msg = document.getElementById('setup-msg');
+      msg.textContent = '';
+      const username = document.getElementById('setup-user').value.trim();
+      const password = document.getElementById('setup-pass').value;
+      const confirm_password = document.getElementById('setup-pass2').value;
+      if (password !== confirm_password) { msg.textContent = '两次输入的密码不一致'; return; }
+      try {
+        await api('/api/auth/setup', { method: 'POST', body: JSON.stringify({ username, password, confirm_password }) });
+        document.getElementById('setup-screen').style.display = 'none';
+        initApp();
+      } catch (e) {
+        msg.textContent = e.message || '初始化失败';
+      }
+    }
     async function initApp() {
+      try {
+        const st = await api('/api/auth/setup_status');
+        if (st && st.needs_setup) { showSetup(); return; }
+      } catch {}
+      document.getElementById('setup-screen').style.display = 'none';
       try { BOOT = await api('/api/bootstrap'); } catch { showLogin(); return; }
       showApp();
       document.getElementById('cur-user').textContent = `${BOOT.user.username} · ${BOOT.user.role}`;
@@ -731,6 +965,8 @@
       fillSelect('pf-lang', BOOT.languages.map(l => ({ v: l.code, t: l.name })));
       fillSelect('dm-screen', BOOT.screen_styles.map(s => ({ v: s.id, t: s.name })));
       fillSelect('dm-led', (BOOT.led_modes || []).map(l => ({ v: l.id, t: l.name })));
+      if (document.getElementById('hq-screen')) fillSelect('hq-screen', BOOT.screen_styles.map(s => ({ v: s.id, t: s.name })));
+      if (document.getElementById('hq-led')) fillSelect('hq-led', (BOOT.led_modes || []).map(l => ({ v: l.id, t: l.name })));
       const savedTab = (location.hash || '').replace('#', '') || (() => { try { return localStorage.getItem('echosoul_tab'); } catch { return ''; } })() || 'overview';
       if (document.getElementById('tab-' + savedTab)) switchTab(savedTab);
       else loadDashboard();
@@ -774,11 +1010,37 @@
       const d = await api('/api/dashboard');
       DEVICES = d.devices || [];
       const onlineCnt = DEVICES.filter(x => x.online).length;
+      const dev0 = DEVICES[0] || null;
+      const h = new Date().getHours();
+      const greet = h < 6 ? '夜深了，还没休息呀' : h < 9 ? '早上好' : h < 12 ? '上午好' : h < 14 ? '中午好' : h < 18 ? '下午好' : h < 22 ? '晚上好' : '晚安时间到';
+      const grEl = document.getElementById('home-greeting');
+      if (grEl) grEl.textContent = greet;
+      const pill = document.getElementById('home-status-pill');
+      if (pill) {
+        pill.innerHTML = onlineCnt > 0
+          ? `<span style="width:7px;height:7px;border-radius:50%;background:#22c55e;display:inline-block;"></span> 在线陪伴中`
+          : `<span style="width:7px;height:7px;border-radius:50%;background:#94a3b8;display:inline-block;"></span> 离线休息中`;
+      }
+      const meta = document.getElementById('home-dev-meta');
+      if (meta && dev0) meta.textContent = `${dev0.name || '我的小灵'} · ${dev0.mac} · 音量 ${dev0.speaker_volume ?? 70}% · ${dev0.online ? '在线' : '离线'}`;
+      if (dev0) {
+        const hv = document.getElementById('hq-vol');
+        const hvv = document.getElementById('hq-vol-val');
+        const hl = document.getElementById('hq-led');
+        const hs = document.getElementById('hq-screen');
+        if (hv) hv.value = dev0.speaker_volume ?? 70;
+        if (hvv) hvv.textContent = (dev0.speaker_volume ?? 70) + '%';
+        if (hl && dev0.led_mode) hl.value = dev0.led_mode;
+        if (hs && dev0.screen_style) hs.value = dev0.screen_style;
+      }
+      const rbCur = document.getElementById('rebind-cur-mac');
+      if (rbCur && dev0) rbCur.textContent = dev0.mac;
+      const rbName = document.getElementById('rebind-name');
+      if (rbName && dev0 && !rbName.value) rbName.value = dev0.name || '我的小灵';
       document.getElementById('st-online').textContent = `${onlineCnt} / ${DEVICES.length}`;
       document.getElementById('st-llm').textContent = d.active_llm ? d.active_llm.model : '未配置';
       document.getElementById('st-msg').textContent = d.stats.messages;
       document.getElementById('st-mem').textContent = d.stats.memories;
-      renderDevicesTable('overview-devices-table', DEVICES);
       const chatSel = document.getElementById('chat-device-select');
       if (chatSel) {
         const prev = chatSel.value;
@@ -786,6 +1048,61 @@
           + '<option value="web">仅网页模拟测试</option>';
         if (prev && Array.from(chatSel.options).some(o => o.value === prev)) chatSel.value = prev;
       }
+      try {
+        const dy = await api('/api/diary?page=1&page_size=3');
+        if (dy.today_life) {
+          const L = dy.today_life;
+          const _s = (id, v) => { const x = document.getElementById(id); if (x) x.textContent = v; };
+          _s('hm-days', `第 ${L.days_together} 天`);
+          _s('hm-sleep', L.sleep_text);
+          _s('hm-wake', `${L.wake_count} 次`);
+          _s('hm-night-wake', `其中深夜 ${L.night_wake_count} 次`);
+          _s('hm-chats', `${L.chat_turns} 句`);
+          _s('hm-diaries', `${L.diaries_written} 篇`);
+          if (pill && L.is_sleeping) {
+            pill.innerHTML = `<span style="width:7px;height:7px;border-radius:50%;background:#a78bfa;display:inline-block;"></span> 睡眠中 · 已睡 ${L.current_sleep_text || '0 分钟'}`;
+          }
+        }
+        const prevBox = document.getElementById('home-diary-preview');
+        if (prevBox) {
+          prevBox.innerHTML = (dy.items || []).map(n => `
+            <div onclick="switchTab('diary')" style="cursor:pointer;background:#fffdf6;border:1px solid #e6dbc5;border-radius:10px;padding:10px 12px 10px 20px;box-shadow:0 2px 6px rgba(90,65,35,0.05);background-image:linear-gradient(90deg,transparent 11px,#f2cbc2 11px,#f2cbc2 12px,transparent 12px);">
+              <div style="font-size:11px;color:#9b866c;margin-bottom:4px;">${esc(n.theme || '随笔')} · ${esc(n.created_at)}</div>
+              <div style="font-size:13px;line-height:1.6;color:#4a3d2f;font-family:'PingFang SC','Kaiti SC','STKaiti',serif;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(n.content || '')}</div>
+            </div>`).join('') || '<div style="grid-column:1/-1;color:#9b866c;font-size:12.5px;">小本本还是空的，点右上角「写一篇随笔」试试吧</div>';
+        }
+      } catch {}
+    }
+    async function saveHomeQuickDevice() {
+      const dev0 = DEVICES[0];
+      if (!dev0) { toast('未绑定设备', true); return; }
+      const vol = Number(document.getElementById('hq-vol')?.value ?? 70);
+      const led = document.getElementById('hq-led')?.value || dev0.led_mode || 'standard';
+      const screen = document.getElementById('hq-screen')?.value || dev0.screen_style || '128x64_sh1106_cute';
+      await api(`/api/devices/${dev0.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: dev0.name || '我的小灵',
+          duplex_mode: dev0.duplex_mode || 'full',
+          screen_style: screen,
+          led_mode: led,
+          speaker_volume: vol,
+          llm_config_id: dev0.llm_config_id || null,
+        }),
+      });
+      toast('已保存，设备约 10 秒内自动同步');
+      loadDashboard();
+    }
+    async function rebindSingleDevice() {
+      const mac = (document.getElementById('rebind-mac')?.value || '').trim();
+      const name = (document.getElementById('rebind-name')?.value || '').trim();
+      if (!mac) { toast('请输入新设备 MAC', true); return; }
+      try {
+        await api('/api/device/rebind', { method: 'POST', body: JSON.stringify({ mac, name }) });
+        toast('已换绑到新设备');
+        document.getElementById('rebind-mac').value = '';
+        loadDashboard();
+      } catch (e) { toast(e.message || '换绑失败', true); }
     }
 
     async function loadDevicesPage() {
@@ -1050,8 +1367,32 @@
       } catch (e) { toast(e.message, true); }
     }
 
+    function copyTextById(id) {
+      const txt = (document.getElementById(id)?.textContent || '').trim();
+      if (!txt || txt === '-') return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(() => toast('已复制')).catch(() => toast('复制失败，请手动选中', true));
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = txt; document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); toast('已复制'); } catch { toast('复制失败，请手动选中', true); }
+        document.body.removeChild(ta);
+      }
+    }
+    function refreshSecurityUrls(publicWs) {
+      const base = location.origin;
+      const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+      const autoWs = wsProto + location.host + '/ws';
+      const wsEl = document.getElementById('sec-ws-url');
+      const otaEl = document.getElementById('sec-ota-url');
+      const baseEl = document.getElementById('sec-base-url');
+      if (wsEl) wsEl.textContent = (publicWs || '').trim() || autoWs;
+      if (otaEl) otaEl.textContent = base + '/ota/';
+      if (baseEl) baseEl.textContent = base;
+    }
     async function loadSettings() {
       const s = await api('/api/settings');
+      refreshSecurityUrls(s.public_ws_url || '');
       document.getElementById('set-tts-key').value = s.tts_api_key || '';
       document.getElementById('set-ws-url').value = s.public_ws_url || '';
       document.getElementById('set-wake-greet').value = s.wake_greeting ?? '';
@@ -1189,6 +1530,7 @@
     }
 
     // 记忆 / 对话 / 提醒
+    let DIARY_PAGE = 1;
     async function loadMemories() {
       const d = await api('/api/memories?q=' + encodeURIComponent(document.getElementById('mem-search').value.trim()));
       document.getElementById('mem-list').innerHTML = (d.items || []).map(m => `
@@ -1199,21 +1541,118 @@
           <button class="btn danger" onclick="delMemory(${m.id})">删</button>
         </div>`).join('') || '<div style="color:var(--muted);font-size:12px;">暂无记录</div>';
     }
+    async function loadDiary(page) {
+      if (page) DIARY_PAGE = page;
+      const el = document.getElementById('diary-list');
+      if (!el) return;
+      const q = (document.getElementById('diary-search')?.value || '').trim();
+      const d = await api(`/api/diary?q=${encodeURIComponent(q)}&page=${DIARY_PAGE}&page_size=9`);
+      const tg = document.getElementById('diary-enabled-toggle');
+      if (tg) tg.checked = !!d.enabled;
+      if (d.today_life) {
+        const L = d.today_life;
+        const _set = (id, v) => { const x = document.getElementById(id); if (x) x.textContent = v; };
+        _set('dl-days', `第 ${L.days_together} 天`);
+        _set('dl-sleep', L.sleep_text);
+        _set('dl-wake', `${L.wake_count} 次`);
+        _set('dl-night-wake', `其中深夜 ${L.night_wake_count} 次`);
+        _set('dl-chats', `${L.chat_turns} 句`);
+        _set('dl-diaries', `${L.diaries_written} 篇`);
+      }
+      el.innerHTML = (d.items || []).map(n => {
+        const txt = String(n.content || '');
+        const theme = n.theme || '随笔';
+        const badgeBg = theme.includes('梦') ? '#ece6fa' : (theme.includes('睡醒') ? '#e7f2fa' : '#f4ebda');
+        const badgeFg = theme.includes('梦') ? '#5e4a8c' : (theme.includes('睡醒') ? '#3b6a8c' : '#7a6042');
+        return `
+        <div style="display:flex;flex-direction:column;justify-content:space-between;background:#fffdf6;border:1px solid #e6dbc5;border-radius:12px;padding:12px 14px 10px 24px;position:relative;box-shadow:0 3px 10px rgba(90,65,35,0.06);background-image:linear-gradient(90deg,transparent 14px,#f2cbc2 14px,#f2cbc2 15px,transparent 15px),repeating-linear-gradient(180deg,transparent 0px,transparent 25px,rgba(180,158,128,0.18) 25px,rgba(180,158,128,0.18) 26px);">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
+              <span style="display:inline-block;padding:2px 8px;border-radius:999px;background:${badgeBg};color:${badgeFg};font-size:11px;font-weight:600;">${esc(theme)}</span>
+              <span style="font-size:11px;color:#9b866c;">${esc(n.created_at)}</span>
+            </div>
+            <div id="diary-txt-${n.id}" data-collapsed="1" style="font-size:13.5px;line-height:26px;color:#4a3d2f;font-family:'PingFang SC','Kaiti SC','STKaiti',serif;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;">${esc(txt)}</div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;padding-top:6px;border-top:1px dashed rgba(170,145,112,0.3);">
+            <a id="diary-more-${n.id}" href="javascript:void(0)" style="visibility:hidden;font-size:12px;color:#b86b3a;text-decoration:none;font-weight:500;" onclick="toggleDiaryMore(${n.id}, this)">展开全文</a>
+            <button class="btn danger" style="padding:2px 8px;font-size:11px;opacity:0.8;" onclick="delDiary(${n.id})">删</button>
+          </div>
+        </div>`;
+      }).join('') || '<div style="grid-column:1/-1;color:#9b866c;font-size:13px;padding:36px 0;text-align:center;">这本小本本还是空白页，等她醒来写第一篇，或点右上角「现在写一篇」</div>';
+      requestAnimationFrame(() => {
+        (d.items || []).forEach(n => {
+          const box = document.getElementById('diary-txt-' + n.id);
+          const lnk = document.getElementById('diary-more-' + n.id);
+          if (box && lnk && box.scrollHeight > box.clientHeight + 2) {
+            lnk.style.visibility = 'visible';
+          }
+        });
+      });
+      const pager = document.getElementById('diary-pager');
+      if (pager) {
+        const tp = d.total_pages || 1;
+        const cp = d.page || 1;
+        const tot = d.total || 0;
+        pager.innerHTML = tot > 0 ? `
+          <button class="btn secondary sm" ${cp <= 1 ? 'disabled style="opacity:0.45;"' : `onclick="loadDiary(${cp - 1})"`}>上一页</button>
+          <span>第 ${cp} / ${tp} 页（共 ${tot} 篇）</span>
+          <button class="btn secondary sm" ${cp >= tp ? 'disabled style="opacity:0.45;"' : `onclick="loadDiary(${cp + 1})"`}>下一页</button>
+        ` : '';
+      }
+    }
+    function toggleDiaryMore(id, a) {
+      const box = document.getElementById('diary-txt-' + id);
+      if (!box) return;
+      const collapsed = box.getAttribute('data-collapsed') === '1';
+      if (collapsed) {
+        box.setAttribute('data-collapsed', '0');
+        box.style.display = 'block';
+        box.style.webkitLineClamp = 'unset';
+        box.style.overflow = 'visible';
+        if (a) a.textContent = '收起';
+      } else {
+        box.setAttribute('data-collapsed', '1');
+        box.style.display = '-webkit-box';
+        box.style.webkitLineClamp = '3';
+        box.style.overflow = 'hidden';
+        if (a) a.textContent = '展开全文';
+      }
+    }
+    async function toggleDiaryEnabled(checked) {
+      await api('/api/diary/toggle', { method: 'POST', body: JSON.stringify({ enabled: !!checked }) });
+      toast(checked ? '已开启小本本（可作背景随笔引用）' : '已关闭小本本（不再自动写或引用）');
+    }
+    async function writeDiaryNow() {
+      toast('正在写一篇新鲜随笔…');
+      await api('/api/diary/write', { method: 'POST' });
+      loadDiary(1);
+      toast('已写进小本本');
+    }
+    async function delDiary(id) { await api(`/api/diary/${id}`, { method: 'DELETE' }); loadDiary(DIARY_PAGE); }
+    async function clearAllDiary() { if (!confirm('确认清空小本本？')) return; await api('/api/diary/clear', { method: 'POST' }); toast('已清空'); loadDiary(1); }
     async function addMemory() { const i = document.getElementById('mem-new'); if (!i.value.trim()) return; await api('/api/memories', { method: 'POST', body: JSON.stringify({ fact: i.value.trim() }) }); i.value = ''; toast('已添加'); loadMemories(); }
     async function saveMemory(id, pinned) { await api(`/api/memories/${id}`, { method: 'PUT', body: JSON.stringify({ fact: document.getElementById(`mem-edit-${id}`).value.trim(), pinned }) }); toast('已更新'); loadMemories(); }
     async function delMemory(id) { await api(`/api/memories/${id}`, { method: 'DELETE' }); loadMemories(); }
 
     async function loadMessages() {
       const d = await api('/api/messages?q=' + encodeURIComponent(document.getElementById('msg-search').value.trim()));
-      document.getElementById('msg-list').innerHTML = (d.items || []).map(m => `
+      document.getElementById('msg-list').innerHTML = (d.items || []).map(m => {
+        const baseWho = m.role === 'user' ? (m.speaker_name ? m.speaker_name : '我') : 'AI';
+        const rel = (m.relation_tag || '').trim();
+        const who = (m.role === 'user' && rel) ? `${baseWho} · ${rel}` : baseWho;
+        const isUser = m.role === 'user';
+        const isStranger = isUser && String(baseWho).startsWith('陌生人');
+        const badgeStyle = isStranger ? 'background:#f0ece6;color:#7a6f62;' : '';
+        return `
         <div class="list-row">
           <div style="flex:1;">
-            <div style="font-size:11px;color:var(--muted);margin-bottom:4px;"><span class="badge ${m.role === 'user' ? 'accent' : ''}">${m.role === 'user' ? '我' : 'AI'}</span> ${esc(m.device_mac)} · ${esc(m.created_at)}</div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:4px;"><span class="badge ${isUser && !isStranger ? 'accent' : ''}" style="${badgeStyle}">${esc(who)}</span> ${esc(m.device_mac)} · ${esc(m.created_at)}</div>
             <input id="msg-edit-${m.id}" value="${esc(m.content || '')}" />
           </div>
           <button class="btn sm" onclick="saveMessage(${m.id})">存</button>
           <button class="btn danger" onclick="delMessage(${m.id})">删</button>
-        </div>`).join('') || '<div style="color:var(--muted);font-size:12px;">暂无对话</div>';
+        </div>`;
+      }).join('') || '<div style="color:var(--muted);font-size:12px;">暂无对话</div>';
     }
     async function saveMessage(id) { await api(`/api/messages/${id}`, { method: 'PUT', body: JSON.stringify({ content: document.getElementById(`msg-edit-${id}`).value.trim() }) }); toast('已更新'); }
     async function delMessage(id) { await api(`/api/messages/${id}`, { method: 'DELETE' }); loadMessages(); }

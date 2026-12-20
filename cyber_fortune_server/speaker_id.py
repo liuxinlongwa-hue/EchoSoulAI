@@ -43,6 +43,29 @@ _EXTRACTOR = None
 _LOCK = threading.Lock()
 _SPEAKERS_CACHE: Optional[Dict[str, List[float]]] = None
 _META_CACHE: Optional[Dict[str, Dict[str, str]]] = None
+_LAST_EMA_TS: Dict[str, float] = {}
+
+
+def adapt_speaker_ema(name: str, emb: np.ndarray, alpha: float = 0.05, min_interval_sec: float = 30.0) -> bool:
+    """高置信度在线自适应 EMA 融合：把实机麦克风声纹以极小权重慢慢融入库里，越聊越准。"""
+    import time
+    if not name or emb is None or name not in _load_speakers():
+        return False
+    now = time.monotonic()
+    if now - _LAST_EMA_TS.get(name, 0.0) < min_interval_sec:
+        return False
+    data = _load_speakers()
+    old = np.array(data[name], dtype=np.float32)
+    merged = (1.0 - alpha) * old + alpha * emb.astype(np.float32, copy=False)
+    n = float(np.linalg.norm(merged))
+    if n <= 1e-6:
+        return False
+    merged /= n
+    data[name] = merged.tolist()
+    _save_speakers(data)
+    _LAST_EMA_TS[name] = now
+    print(f"[SPEAKER-EMA] adapted '{name}' (alpha={alpha})")
+    return True
 # 短期临时声纹聚类（内存，30 分钟过期，最多 8 人），用来在对方自我介绍前先区分“朋友1 / 朋友2”
 _TEMP_SPEAKERS: Dict[str, Dict] = {}
 _TEMP_SEQ = 0

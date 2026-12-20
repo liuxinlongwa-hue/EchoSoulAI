@@ -199,6 +199,17 @@ def init_db() -> None:
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
             cur.execute("""
+                CREATE TABLE IF NOT EXISTS diary_notes (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id INT NOT NULL DEFAULT 1,
+                    content TEXT NOT NULL,
+                    mood VARCHAR(32) NOT NULL DEFAULT '',
+                    theme VARCHAR(64) NOT NULL DEFAULT '',
+                    created_at DATETIME NOT NULL,
+                    INDEX idx_diary_user_id (user_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+            cur.execute("""
                 CREATE TABLE IF NOT EXISTS reminders (
                     id INT AUTO_INCREMENT PRIMARY KEY,
                     due_time VARCHAR(32) NOT NULL,
@@ -228,6 +239,9 @@ def init_db() -> None:
             cur.execute("SHOW COLUMNS FROM reminders LIKE 'repeat_rule'")
             if not cur.fetchone():
                 cur.execute("ALTER TABLE reminders ADD COLUMN repeat_rule VARCHAR(16) NOT NULL DEFAULT 'once' AFTER status")
+            cur.execute("SHOW COLUMNS FROM messages LIKE 'speaker_name'")
+            if not cur.fetchone():
+                cur.execute("ALTER TABLE messages ADD COLUMN speaker_name VARCHAR(64) NOT NULL DEFAULT '' AFTER role")
             cur.execute("SHOW COLUMNS FROM devices LIKE 'is_bound'")
             if not cur.fetchone():
                 cur.execute("ALTER TABLE devices ADD COLUMN is_bound TINYINT(1) NOT NULL DEFAULT 1")
@@ -246,17 +260,18 @@ def init_db() -> None:
                 if not cur.fetchone():
                     cur.execute(f"ALTER TABLE `{tbl}` ADD COLUMN user_id INT NOT NULL DEFAULT 1, ADD INDEX idx_user_id (user_id)")
 
-            # 1. 初始化默认管理员（优先读取环境变量 ADMIN_DEFAULT_PASSWORD，未设置时随机生成并仅打印一次）
-            cur.execute("SELECT id FROM users WHERE username = %s", ("admin",))
-            if not cur.fetchone():
-                import secrets
-                init_pw = os.getenv("ADMIN_DEFAULT_PASSWORD") or secrets.token_urlsafe(12)
+            # 1. 若通过环境变量显式指定 ADMIN_DEFAULT_PASSWORD 则自动创建管理员；否则留空，交由首次打开网页时的初始化向导设置
+            cur.execute("SELECT COUNT(*) AS cnt FROM users")
+            user_cnt = int((cur.fetchone() or {}).get("cnt") or 0)
+            if user_cnt == 0 and os.getenv("ADMIN_DEFAULT_PASSWORD"):
+                init_pw = os.getenv("ADMIN_DEFAULT_PASSWORD")
                 cur.execute(
                     "INSERT INTO users (username, password_hash, role, created_at) VALUES (%s, %s, %s, %s)",
                     ("admin", hash_password(init_pw), "admin", now_str()),
                 )
-                if not os.getenv("ADMIN_DEFAULT_PASSWORD"):
-                    print(f"[SECURITY] Initial admin created -> username=admin password={init_pw}")
+                print("[SECURITY] Initial admin created from ADMIN_DEFAULT_PASSWORD")
+            elif user_cnt == 0:
+                print("[SETUP] No admin account found — first visit to the Web UI will open the admin setup wizard.")
 
             # 2. 初始化默认系统设置（首账号存在后默认关闭公开注册）
             _seed_defaults_from_legacy(cur)
