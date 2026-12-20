@@ -3964,14 +3964,20 @@ async def stream_persona_reply_and_speak(
             _rt.append({"ts": _ts_now, "role": "assistant", "label": "AI", "text": full_text})
             if len(_rt) > 20:
                 speaking_flag["room_turns"] = _rt[-20:]
-            # 动态保存说话人：任意已录入声纹的人存真名；临时聚类陌生人存「陌生人#N」，后续认识后自动回填真名，见证从陌生到熟悉
+            # 动态保存说话人：任意已录入声纹的人存真名；临时聚类陌生人存「陌生人#N」；
+            # 若声纹库为空（新部署未录声纹），直接保存全部正常对话，避免后台只剩“拜拜”！
             _raw_spk = (speaker_name or "").strip()
+            _has_any_vp = False
+            try:
+                _has_any_vp = bool(speaker_id.is_available() and len(speaker_id.list_speakers()) > 0)
+            except Exception:
+                pass
             if _raw_spk.startswith("temp_"):
                 _tk_num = _raw_spk.replace("temp_", "") or "1"
                 _save_spk = f"陌生人#{_tk_num}"
                 db_append_message(device_mac, "user", user_text, speaker_name=_save_spk)
                 db_append_message(device_mac, "assistant", full_text, "happy", "流式自然", speaker_name="AI")
-            elif not _is_guest_like and (_spk_role == "owner" or (_raw_spk and _raw_spk != "guest")):
+            elif (not _has_any_vp) or (not _is_guest_like and (_spk_role == "owner" or (_raw_spk and _raw_spk != "guest"))):
                 db_append_message(device_mac, "user", user_text, speaker_name=_raw_spk)
                 db_append_message(device_mac, "assistant", full_text, "happy", "流式自然", speaker_name="AI")
             print(f"[LLM-STREAM] ({(time.monotonic()-t0)*1000:.0f}ms total spk={speaker_name or 'unknown'} role={_spk_role} scene={'multi' if len(_seen_spks)>=2 else 'solo'}) {full_text}")
