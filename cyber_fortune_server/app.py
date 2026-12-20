@@ -2994,11 +2994,28 @@ async def api_delete_diary(did: int, user: Dict[str, Any] = Depends(get_current_
 
 @app.post("/api/device/rebind")
 async def api_rebind_single_device(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
-    """单用户专属模式：1 个账号仅绑定 1 台设备，支持无缝换绑到新 MAC 并保留原有偏好。"""
+    """单用户专属模式：1 个账号仅绑定 1 台设备，支持直接填屏幕上的 6 位配对码（兼容 MAC）无缝换绑。"""
     body = await request.json()
-    new_mac = re.sub(r"[^0-9a-f:]", "", (body.get("mac") or "").strip().lower())
-    if not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", new_mac):
-        raise HTTPException(status_code=400, detail="MAC 格式无效，示例：ec:d6:1b:d0:04:bc")
+    code = (body.get("code") or "").strip()
+    raw_mac = (body.get("mac") or "").strip()
+    new_mac = ""
+    if re.fullmatch(r"\d{6}", code):
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT mac, expires_at FROM device_bindings WHERE code=%s", (code,))
+                b = cur.fetchone()
+                if not b or b["expires_at"] < dt.datetime.now():
+                    raise HTTPException(status_code=404, detail="6 位配对码无效或已过期，请看设备屏幕重试")
+                new_mac = (b["mac"] or "").strip().lower()
+                cur.execute("DELETE FROM device_bindings WHERE mac=%s", (new_mac,))
+    elif raw_mac:
+        cand = re.sub(r"[^0-9a-f:]", "", raw_mac.lower())
+        if not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", cand):
+            raise HTTPException(status_code=400, detail="请输入设备屏幕上的 6 位配对码（或有效 MAC 地址）")
+        new_mac = cand
+    else:
+        raise HTTPException(status_code=400, detail="请输入设备屏幕上的 6 位配对码")
+
     new_name = (body.get("name") or "").strip() or "我的小灵"
     uid = int(user["id"])
     with db.get_conn() as conn:

@@ -775,7 +775,7 @@
                 </div>
               </div>
               <div style="margin-top:10px;font-size:12px;color:var(--muted);line-height:1.6;">
-                极简配对流程：① 给 ESP32 写入上面的 <strong>OTA 地址</strong> → ② 设备连上 Wi-Fi 后自动上报 MAC 并请求 <code>/ota/</code> 下发最新 <strong>WS 地址</strong> → ③ 把设备 MAC 填入下方「换绑设备」即可完成绑定（1 账号 · 1 设备）。
+                极简配对流程：① 给 ESP32 写入上面的 <strong>OTA 地址</strong> → ② 设备联网后屏幕会显示 <strong>6 位数字配对码</strong> → ③ 把 6 位配对码填入下方即可一键绑定或换绑（1 账号 · 1 设备）。
               </div>
             </div>
             <div class="grid-2">
@@ -787,10 +787,10 @@
                   </div>
                 </div>
                 <div style="display:flex;flex-direction:column;gap:10px;">
-                  <div style="font-size:12px;color:var(--muted);">当前绑定 MAC：<span id="rebind-cur-mac" class="badge">-</span></div>
-                  <label>新设备名称 <input id="rebind-name" placeholder="例如：我的小灵" /></label>
-                  <label>新设备 MAC <input id="rebind-mac" placeholder="ec:d6:1b:d0:04:bc" /></label>
-                  <button class="btn sm" onclick="rebindSingleDevice()">换绑设备</button>
+                  <div style="font-size:12px;color:var(--muted);">当前绑定设备：<span id="rebind-cur-mac" class="badge">-</span></div>
+                  <label>设备名称 <input id="rebind-name" placeholder="例如：我的小灵" /></label>
+                  <label>6 位配对码（设备屏幕上显示） <input id="rebind-mac" placeholder="输入 6 位数字配对码（也兼容填 MAC）" /></label>
+                  <button class="btn sm" onclick="rebindSingleDevice()">绑定 / 换绑设备</button>
                 </div>
                 <input id="set-allow-reg" type="checkbox" style="display:none;" />
               </div>
@@ -1094,15 +1094,16 @@
       loadDashboard();
     }
     async function rebindSingleDevice() {
-      const mac = (document.getElementById('rebind-mac')?.value || '').trim();
+      const val = (document.getElementById('rebind-mac')?.value || '').trim();
       const name = (document.getElementById('rebind-name')?.value || '').trim();
-      if (!mac) { toast('请输入新设备 MAC', true); return; }
+      if (!val) { toast('请输入设备屏幕上的 6 位配对码', true); return; }
+      const payload = /^\d{6}$/.test(val) ? { code: val, name } : { mac: val, name };
       try {
-        await api('/api/device/rebind', { method: 'POST', body: JSON.stringify({ mac, name }) });
-        toast('已换绑到新设备');
+        await api('/api/device/rebind', { method: 'POST', body: JSON.stringify(payload) });
+        toast('已绑定 / 换绑到新设备');
         document.getElementById('rebind-mac').value = '';
         loadDashboard();
-      } catch (e) { toast(e.message || '换绑失败', true); }
+      } catch (e) { toast(e.message || '绑定失败', true); }
     }
 
     async function loadDevicesPage() {
