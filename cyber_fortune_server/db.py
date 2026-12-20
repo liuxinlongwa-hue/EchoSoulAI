@@ -302,7 +302,7 @@ def _seed_defaults_from_legacy(cur) -> None:
     srv = legacy.get("server", {})
 
     _set_setting_if_missing(cur, "allow_registration", False)
-    _set_setting_if_missing(cur, "public_ws_url", srv.get("public_ws_url", "ws://192.168.1.4:8090/ws"))
+    _set_setting_if_missing(cur, "public_ws_url", srv.get("public_ws_url", ""))
     _set_setting_if_missing(cur, "tts_api_key", tts.get("api_key", ""))
     _set_setting_if_missing(cur, "asr_api_key", asr.get("api_key", ""))
     _set_setting_if_missing(cur, "asr_url", asr.get("url", "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime"))

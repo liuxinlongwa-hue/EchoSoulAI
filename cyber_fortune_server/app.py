@@ -2624,7 +2624,7 @@ async def api_get_settings(user: Dict[str, Any] = Depends(require_admin)):
     return {
         "ok": True,
         "allow_registration": False,
-        "public_ws_url": db.get_setting("public_ws_url", "ws://192.168.1.4:8090/ws"),
+        "public_ws_url": db.get_setting("public_ws_url", ""),
         "tts_api_key": db.get_setting("tts_api_key", ""),
         "asr_api_key": db.get_setting("asr_api_key", ""),
         "asr_url": db.get_setting("asr_url", "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime"),
