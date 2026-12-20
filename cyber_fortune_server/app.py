@@ -29,6 +29,7 @@ import music_player
 import speaker_id
 import tools_extra
 import tts_ws
+import asr_ws
 from personas_templates import (
     LANGUAGE_OPTIONS,
     LED_MODES,
@@ -2630,6 +2631,7 @@ async def api_get_settings(user: Dict[str, Any] = Depends(require_admin)):
         "ok": True,
         "allow_registration": False,
         "public_ws_url": db.get_setting("public_ws_url", ""),
+        "asr_engine": db.get_setting("asr_engine", "sensevoice"),
         "tts_api_key": db.get_setting("tts_api_key", ""),
         "asr_api_key": db.get_setting("asr_api_key", ""),
         "asr_url": db.get_setting("asr_url", "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime"),
@@ -2655,7 +2657,7 @@ async def api_get_settings(user: Dict[str, Any] = Depends(require_admin)):
 async def api_save_settings(request: Request, user: Dict[str, Any] = Depends(require_admin)):
     body = await request.json()
     for k in (
-        "public_ws_url", "tts_api_key", "asr_api_key",
+        "public_ws_url", "tts_api_key", "asr_api_key", "asr_engine",
         "asr_url", "asr_model", "wake_greeting", "wake_words", "wake_words_zh",
         "proactive_chat_enabled", "proactive_chat_start_hour", "proactive_chat_end_hour",
         "proactive_chat_min_minutes", "proactive_chat_max_minutes", "proactive_chat_prompt",
@@ -4350,6 +4352,21 @@ async def xiaozhi_ws(ws: WebSocket):
                     pcm = _np.clip(_pcm_arr, -32768.0, 32767.0).astype(_np.int16).tobytes()
 
                 results = await asyncio.to_thread(session.feed_pcm16k, pcm)
+                # 若后台切换为「火山 Seed-ASR 2.0 双向流式」，复用本地 VAD 切分好的 seg_samples 走火山极速识别（解放 2C2G CPU）
+                _asr_eng = (db.get_setting("asr_engine", "sensevoice") or "sensevoice").strip().lower()
+                _volc_key = (db.get_setting("tts_api_key", "") or "").strip() if _asr_eng == "volcengine" else ""
+                if _asr_eng == "volcengine" and _volc_key and results:
+                    for _it in results:
+                        _ss = _it.get("samples")
+                        if _ss is not None and _ss.size >= 3200:
+                            try:
+                                _pcm16 = _np.clip(_ss * 32767.0, -32768.0, 32767.0).astype(_np.int16).tobytes()
+                                _vtxt, _vms = await asr_ws.recognize_pcm16k(_volc_key, _pcm16)
+                                if _vtxt:
+                                    _it["text"] = _vtxt
+                                    _it["ms"] = _vms
+                            except Exception as _ve:
+                                print(f"[ASR-WS FALLBACK] {_ve}")
                 # 实时语音状态反馈：刚检测到你开口说话时，立刻把屏幕切到「正在听...」
                 try:
                     _vad_now = bool(session.vad and session.vad.is_speech_detected())

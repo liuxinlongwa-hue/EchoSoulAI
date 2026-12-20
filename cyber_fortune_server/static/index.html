@@ -586,7 +586,13 @@
                 <button class="btn sm" onclick="saveGlobalSettings()">保存设置</button>
               </div>
               <div class="grid-2">
-                <label>火山 TTS 3.0 API Key <input id="set-tts-key" type="password" /></label>
+                <label>火山 TTS 3.0 API Key（与 Seed-ASR 2.0 共用） <input id="set-tts-key" type="password" /></label>
+                <label>语音识别引擎（ASR）
+                  <select id="set-asr-engine">
+                    <option value="sensevoice">本地 SenseVoiceSmall int8（免费 · 含咳嗽/笑声/情绪）</option>
+                    <option value="volcengine">火山 Seed-ASR 2.0 双向流式（推荐 2C2G · 复用上面 Key）</option>
+                  </select>
+                </label>
                 <label>设备 WebSocket 接入地址 <input id="set-ws-url" /></label>
                 <label>唤醒开场白风格（留空由 AI 每次实时生成） <input id="set-wake-greet" placeholder="例如：俏皮简短应一声（留空更自然）" /></label>
                 <label style="grid-column:1/-1;">自定义唤醒词（直接打中文，逗号分隔，自动转拼音并同步到设备，重启生效） <input id="set-wake-words" placeholder="小灵小灵,你好小灵,小灵你好" /></label>
@@ -1481,6 +1487,7 @@
       const s = await api('/api/settings');
       refreshSecurityUrls(s.public_ws_url || '');
       document.getElementById('set-tts-key').value = s.tts_api_key || '';
+      if (document.getElementById('set-asr-engine')) document.getElementById('set-asr-engine').value = s.asr_engine || 'sensevoice';
       document.getElementById('set-ws-url').value = s.public_ws_url || '';
       document.getElementById('set-wake-greet').value = s.wake_greeting ?? '';
       const wwEl = document.getElementById('set-wake-words');
@@ -1602,6 +1609,7 @@
     async function saveGlobalSettings() {
       await api('/api/settings', { method: 'POST', body: JSON.stringify({
         tts_api_key: document.getElementById('set-tts-key').value.trim(),
+        asr_engine: (document.getElementById('set-asr-engine')?.value || 'sensevoice'),
         public_ws_url: document.getElementById('set-ws-url').value.trim(),
         wake_greeting: document.getElementById('set-wake-greet').value.trim(),
         wake_words_zh: (document.getElementById('set-wake-words') || {}).value ? document.getElementById('set-wake-words').value.trim() : '',

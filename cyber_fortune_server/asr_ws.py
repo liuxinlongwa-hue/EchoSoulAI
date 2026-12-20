@@ -1,0 +1,132 @@
+"""EchoSoul AI 火山引擎豆包语音 · Seed-ASR 2.0 双向流式 WebSocket 识别器。
+- 接口：wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async
+- 鉴权：复用新版豆包语音 X-Api-Key（与 Seed-TTS 3.0 同平台）
+- 特点：解放 2C2G 服务器 CPU，保持本地 Silero VAD + WebRTC AEC3 + ERes2Net Large 声纹完全兼容。
+"""
+
+import asyncio
+import gzip
+import json
+import struct
+import time
+import uuid
+from typing import Tuple
+
+import websockets
+
+SAUC_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+SAUC_RESOURCE_ID = "volc.seedasr.sauc.duration"
+
+_MSG_FULL_CLIENT = 0x1
+_MSG_AUDIO_ONLY = 0x2
+_MSG_FULL_SERVER = 0x9
+_MSG_ERROR_SERVER = 0xF
+
+_FLAG_NONE = 0x0
+_FLAG_LAST_AUDIO = 0x2
+
+_SERIAL_NONE = 0x0
+_SERIAL_JSON = 0x1
+
+_COMP_NONE = 0x0
+_COMP_GZIP = 0x1
+
+
+def _build_header(msg_type: int, flags: int, serial: int, comp: int) -> bytes:
+    return bytes([
+        0x11,  # version=1, header_size=1 (4 bytes)
+        ((msg_type & 0x0F) << 4) | (flags & 0x0F),
+        ((serial & 0x0F) << 4) | (comp & 0x0F),
+        0x00,
+    ])
+
+
+def _pack_full_client(payload_obj: dict) -> bytes:
+    body = gzip.compress(json.dumps(payload_obj, ensure_ascii=False).encode("utf-8"))
+    return _build_header(_MSG_FULL_CLIENT, _FLAG_NONE, _SERIAL_JSON, _COMP_GZIP) + struct.pack(">I", len(body)) + body
+
+
+def _pack_audio(pcm_bytes: bytes, is_last: bool = False) -> bytes:
+    body = gzip.compress(pcm_bytes) if pcm_bytes else b""
+    flags = _FLAG_LAST_AUDIO if is_last else _FLAG_NONE
+    return _build_header(_MSG_AUDIO_ONLY, flags, _SERIAL_NONE, _COMP_GZIP) + struct.pack(">I", len(body)) + body
+
+
+def _parse_server_msg(raw: bytes) -> Tuple[str, bool]:
+    """解析服务端二进制帧，返回 (text, is_final)。"""
+    if not raw or len(raw) < 4:
+        return "", False
+    hdr_size = (raw[0] & 0x0F) * 4
+    msg_type = (raw[1] >> 4) & 0x0F
+    flags = raw[1] & 0x0F
+    comp = raw[2] & 0x0F
+    pos = hdr_size
+    if msg_type == _MSG_ERROR_SERVER:
+        return "", True
+    if msg_type != _MSG_FULL_SERVER:
+        return "", False
+    # 若带序列号标志位（bit0=1），跳过 4 字节 sequence
+    if flags & 0x01:
+        pos += 4
+    if pos + 4 > len(raw):
+        return "", False
+    payload_len = struct.unpack(">I", raw[pos : pos + 4])[0]
+    pos += 4
+    payload = raw[pos : pos + payload_len]
+    if comp == _COMP_GZIP and payload:
+        try:
+            payload = gzip.decompress(payload)
+        except Exception:
+            return "", False
+    try:
+        obj = json.loads(payload.decode("utf-8", errors="ignore"))
+    except Exception:
+        return "", False
+    result = obj.get("result") or {}
+    text = (result.get("text") or "").strip()
+    is_final = bool(flags & 0x02) or bool(flags & 0x03 == 0x03)
+    return text, is_final
+
+
+async def recognize_pcm16k(api_key: str, pcm16k_bytes: bytes, timeout_sec: float = 6.0) -> Tuple[str, float]:
+    """通过火山 Seed-ASR 2.0 双向流式 WS 识别一段 16kHz int16 单声道 PCM，返回 (text, elapsed_ms)。"""
+    if not api_key or not pcm16k_bytes:
+        return "", 0.0
+    t0 = time.monotonic()
+    headers = {
+        "X-Api-Key": api_key.strip(),
+        "X-Api-Resource-Id": SAUC_RESOURCE_ID,
+        "X-Api-Request-Id": str(uuid.uuid4()),
+        "X-Api-Connect-Id": str(uuid.uuid4()),
+    }
+    init_req = {
+        "user": {"uid": "echosoul"},
+        "audio": {"format": "pcm", "rate": 16000, "bits": 16, "channel": 1},
+        "request": {"model_name": "bigmodel", "enable_itn": True, "enable_punc": True},
+    }
+    last_text = ""
+    async with websockets.connect(SAUC_URL, additional_headers=headers, open_timeout=5, max_size=4 * 1024 * 1024) as ws:
+        await ws.send(_pack_full_client(init_req))
+
+        async def _send():
+            chunk_size = 6400  # 200ms @ 16kHz int16
+            total = len(pcm16k_bytes)
+            pos = 0
+            while pos < total:
+                end = min(pos + chunk_size, total)
+                is_last = (end >= total)
+                await ws.send(_pack_audio(pcm16k_bytes[pos:end], is_last=is_last))
+                pos = end
+
+        async def _recv():
+            nonlocal last_text
+            async for msg in ws:
+                if isinstance(msg, bytes):
+                    txt, is_final = _parse_server_msg(msg)
+                    if txt:
+                        last_text = txt
+                    if is_final:
+                        break
+
+        await asyncio.wait_for(asyncio.gather(_send(), _recv()), timeout=timeout_sec)
+    return last_text.strip(), (time.monotonic() - t0) * 1000.0
