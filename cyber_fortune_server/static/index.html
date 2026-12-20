@@ -775,7 +775,11 @@
                 </div>
               </div>
               <div style="margin-top:10px;font-size:12px;color:var(--muted);line-height:1.6;">
-                极简配对流程：① 给 ESP32 写入上面的 <strong>OTA 地址</strong> → ② 设备联网后屏幕会显示 <strong>6 位数字配对码</strong> → ③ 把 6 位配对码填入下方即可一键绑定或换绑（1 账号 · 1 设备）。
+                极简配对流程：① 给 ESP32 写入上面的 <strong>OTA 地址</strong>（或直接点下面一键下载专属固件） → ② 设备联网后屏幕会显示 <strong>6 位数字配对码</strong> → ③ 把 6 位配对码填入下方即可一键绑定或换绑（1 账号 · 1 设备）。
+              </div>
+              <div style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                <button class="btn sm" onclick="downloadCustomFirmware()">一键生成并下载专属固件 (.bin)</button>
+                <span style="font-size:11.5px;color:var(--muted);">自动把当前域名 OTA 地址写入固件并重算校验和 · 刷写偏移 <code>0x10000</code></span>
               </div>
             </div>
             <div class="grid-2">
@@ -1368,6 +1372,31 @@
       } catch (e) { toast(e.message, true); }
     }
 
+    async function downloadCustomFirmware() {
+      const ota = (document.getElementById('sec-ota-url')?.textContent || '').trim();
+      if (!ota || ota === '-') { toast('未检测到 OTA 地址', true); return; }
+      toast('正在生成专属固件…');
+      try {
+        const res = await fetch('/api/firmware/download?ota_url=' + encodeURIComponent(ota), { credentials: 'include' });
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          toast(j.detail || '生成失败，请确认服务端已放置模板固件', true);
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `echosoul-esp32s3-${location.hostname || 'custom'}.bin`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        toast('专属固件已开始下载');
+      } catch (e) {
+        toast('下载失败：' + (e.message || e), true);
+      }
+    }
     function copyTextById(id) {
       const txt = (document.getElementById(id)?.textContent || '').trim();
       if (!txt || txt === '-') return;

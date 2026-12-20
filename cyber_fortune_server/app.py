@@ -2997,6 +2997,78 @@ async def api_delete_diary(did: int, user: Dict[str, Any] = Depends(get_current_
     return {"ok": True}
 
 
+FIRMWARE_TEMPLATE_PATH = Path(__file__).resolve().parent / "firmware" / "echosoul_esp32s3_template.bin"
+FIRMWARE_PLACEHOLDERS = (
+    b"https://ECHOSOUL_OTA_PLACEHOLDER_DO_NOT_EDIT_000000000000000000000000000000000000000000000000000000000000/ota/",
+    b"https://soul.skbro.cn/ota/",
+)
+
+
+def _patch_esp32_firmware_ota(raw_bytes: bytes, ota_url: str) -> bytes:
+    """在内存里无损替换 ESP32-S3 固件中的 OTA URL，并重算段 XOR 校验和与末尾 32 字节 SHA-256。"""
+    import hashlib
+    import struct
+    url_b = ota_url.strip().encode("utf-8")
+    data = bytearray(raw_bytes)
+    patched = False
+    for needle in FIRMWARE_PLACEHOLDERS:
+        idx = data.find(needle)
+        if idx != -1:
+            if len(url_b) > len(needle):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"当前模板预留槽位为 {len(needle)} 字节，你的 OTA 地址（{len(url_b)} 字节）过长；请使用带 128 字节占位槽的新模板固件",
+                )
+            data[idx : idx + len(needle)] = url_b + b"\x00" * (len(needle) - len(url_b))
+            patched = True
+            break
+    if not patched:
+        raise HTTPException(status_code=500, detail="模板固件中未找到可替换的 OTA_URL 槽位")
+    # 重算 ESP32 App 镜像段校验和（XOR）与 SHA-256
+    n_segs = data[1]
+    pos = 24
+    csum = 0xEF
+    for _ in range(n_segs):
+        _addr, slen = struct.unpack_from("<II", data, pos)
+        pos += 8
+        for b in data[pos : pos + slen]:
+            csum ^= b
+        pos += slen
+    pos += (15 - (pos % 16))
+    data[pos] = csum
+    if data[23] == 1 and pos + 33 == len(data):
+        data[-32:] = hashlib.sha256(data[:-32]).digest()
+    return bytes(data)
+
+
+@app.get("/api/firmware/status")
+async def api_firmware_status(user: Dict[str, Any] = Depends(require_admin)):
+    exists = FIRMWARE_TEMPLATE_PATH.exists()
+    size = FIRMWARE_TEMPLATE_PATH.stat().st_size if exists else 0
+    return {"ok": True, "available": exists, "size": size, "path": str(FIRMWARE_TEMPLATE_PATH.name)}
+
+
+@app.get("/api/firmware/download")
+async def api_firmware_download(request: Request, ota_url: str = "", user: Dict[str, Any] = Depends(require_admin)):
+    """后台一键生成适配当前域名的 ESP32-S3 专属固件（无需安装 ESP-IDF，2C2G 秒级生成）。"""
+    if not FIRMWARE_TEMPLATE_PATH.exists():
+        raise HTTPException(status_code=404, detail="服务端尚未放置模板固件 cyber_fortune_server/firmware/echosoul_esp32s3_template.bin")
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").lower()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.hostname or "localhost").strip()
+    target = (ota_url or f"{proto}://{host}/ota/").strip()
+    if not re.match(r"^https?://[^\s/]+", target):
+        raise HTTPException(status_code=400, detail="OTA 地址必须以 http:// 或 https:// 开头")
+    if not target.endswith("/ota/"):
+        target = target.rstrip("/") + "/ota/"
+    patched = await asyncio.to_thread(_patch_esp32_firmware_ota, FIRMWARE_TEMPLATE_PATH.read_bytes(), target)
+    safe_host = re.sub(r"[^a-zA-Z0-9._-]", "_", host)
+    return Response(
+        content=patched,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="echosoul-esp32s3-{safe_host}.bin"'},
+    )
+
+
 @app.post("/api/device/rebind")
 async def api_rebind_single_device(request: Request, user: Dict[str, Any] = Depends(get_current_user)):
     """单用户专属模式：1 个账号仅绑定 1 台设备，支持直接填屏幕上的 6 位配对码（兼容 MAC）无缝换绑。"""
@@ -3186,7 +3258,10 @@ async def ota_endpoint(request: Request):
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM devices WHERE mac=%s", (mac,))
             dev = cur.fetchone()
-    ws_url = db.get_setting("public_ws_url", f"ws://{request.url.hostname}:8090/ws")
+    ws_proto = "wss" if (request.headers.get("x-forwarded-proto") or request.url.scheme).lower() == "https" else "ws"
+    ws_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.hostname or "").strip()
+    auto_ws_url = f"{ws_proto}://{ws_host}/ws" if ws_host else f"{ws_proto}://{request.url.hostname}:8090/ws"
+    ws_url = (db.get_setting("public_ws_url", "") or "").strip() or auto_ws_url
     now_ms = int(dt.datetime.now().timestamp() * 1000)
 
     # 未绑定设备返回 6 位验证码，供用户在平台输入绑定
