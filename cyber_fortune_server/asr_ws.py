@@ -120,9 +120,7 @@ async def recognize_pcm16k(
         "enable_emotion_detection": True,  # 情绪检测：angry/happy/neutral/sad/surprise
         "enable_accelerate_text": True,    # 首字加速
         "accelerate_score": 10,
-        "enable_nonstream": True,          # 开启二遍精修（POI/音乐专有名词必需）
-        "enable_poi_fc": True,             # 地图 POI 推荐词增强
-        "enable_music_fc": True,           # 音乐/歌名识别增强
+        "enable_nonstream": False,         # 关闭二遍精修，避免每句额外多等 500~800ms
     }
     ctx_obj: dict = {}
     if city_name:
