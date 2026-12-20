@@ -4387,10 +4387,10 @@ async def xiaozhi_ws(ws: WebSocket):
                         clean_t = text
                     if not text:
                         continue
-                    print(f"[LOCAL-ASR] ({asr_ms:.0f}ms emo={emo} evt={evt}) {text}")
-                    # 彻底过滤纯标点（如单独的 “。”）和空噪点，不浪费 LLM/TTS
+                    # 彻底过滤纯标点（如单独的 “。”）和空噪点，不浪费声纹/LLM/TTS
                     if not clean_t and not _is_non_speech_evt:
                         continue
+                    print(f"[LOCAL-ASR] ({asr_ms:.0f}ms emo={emo} evt={evt}) {text}")
                     # 声纹识别（核心主人 + 已认识朋友 + 临时声纹聚类）
                     # 关键修复：咳嗽/打喷嚏/笑声/哭声属于非正常发声，声纹分天然偏低，绝不能误判成 guest/陌生人！
                     seg_samples = item.get("samples")
@@ -4460,10 +4460,13 @@ async def xiaozhi_ws(ws: WebSocket):
                         _in_pb_win
                         and (not is_ctrl_cmd)
                         and (not is_barge_in_keyword(text))
-                        and speaker_id.is_available()
-                        and len(speaker_id.list_speakers()) > 0
                     ):
-                        if (not _sp_matched) or (_sp_score < 0.48):
+                        # 无已录入声纹时：播报期间短句/低置信度语音直接视为疑似回声拦截，必须说明确的打断词（停/闭嘴/等一下）才打断，确保零声纹也稳如泰山
+                        if (not speaker_id.is_available()) or len(speaker_id.list_speakers()) == 0:
+                            if len(clean_t) < 6:
+                                print(f"[ECHO-NO-VP BLOCKED] {text}")
+                                continue
+                        elif (not _sp_matched) or (_sp_score < 0.48):
                             print(f"[ECHO-VP BLOCKED] score={_sp_score:.2f} {text}")
                             _blk_cnt = speaking_flag.get("vp_block_count", 0) + 1
                             speaking_flag["vp_block_count"] = _blk_cnt
