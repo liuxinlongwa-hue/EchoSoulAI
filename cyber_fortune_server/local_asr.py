@@ -146,12 +146,13 @@ class LocalVadAsrSession:
             self.vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
             get_recognizer()
 
-    def feed_pcm16k(self, pcm_bytes: bytes) -> list[dict]:
-        """喂入 16kHz int16 PCM，返回 [{'text','ms','emotion','event'}, ...] 列表。"""
+    def feed_pcm16k(self, pcm_bytes: bytes, skip_decode: bool = False) -> list[dict]:
+        """喂入 16kHz int16 PCM，返回 [{'text','ms','emotion','event','samples'}, ...] 列表。
+        当 skip_decode=True（如已切换至云端火山 Seed-ASR 2.0）时，仅运行 ~1ms Silero VAD 切分，彻底跳过本地 SenseVoice CPU 推理。"""
         if not pcm_bytes or self.vad is None:
             return []
-        rec = get_recognizer()
-        if rec is None:
+        rec = None if skip_decode else get_recognizer()
+        if (not skip_decode) and rec is None:
             return []
         samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         if self._pcm_tail.size > 0:
@@ -169,6 +170,9 @@ class LocalVadAsrSession:
                 seg_samples = np.array(seg.samples, dtype=np.float32) if seg.samples is not None else np.empty(0, dtype=np.float32)
                 self.vad.pop()
                 if seg_samples.size < 3200:  # <200ms 杂音忽略
+                    continue
+                if skip_decode:
+                    results.append({"text": "", "ms": 0.0, "emotion": "", "event": "", "samples": seg_samples})
                     continue
                 t0 = time.monotonic()
                 with _DECODE_SEM:

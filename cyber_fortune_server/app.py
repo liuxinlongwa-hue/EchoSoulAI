@@ -4357,11 +4357,12 @@ async def xiaozhi_ws(ws: WebSocket):
                     _pcm_arr = _np.frombuffer(pcm, dtype=_np.int16).astype(_np.float32) * _mic_gain
                     pcm = _np.clip(_pcm_arr, -32768.0, 32767.0).astype(_np.int16).tobytes()
 
-                results = await asyncio.to_thread(session.feed_pcm16k, pcm)
-                # 若后台切换为「火山 Seed-ASR 2.0 双向流式」，复用本地 VAD 切分好的 seg_samples 走火山极速识别（解放 2C2G CPU）
+                # 先检查是否启用云端「火山 Seed-ASR 2.0」：启用时跳过本地 SenseVoice CPU 推理（仅保留 ~1ms Silero VAD 切分）
                 _asr_eng = (db.get_setting("asr_engine", "sensevoice") or "sensevoice").strip().lower()
                 _volc_key = (db.get_setting("tts_api_key", "") or "").strip() if _asr_eng == "volcengine" else ""
-                if _asr_eng == "volcengine" and _volc_key and results:
+                _use_volc = (_asr_eng == "volcengine" and bool(_volc_key))
+                results = await asyncio.to_thread(session.feed_pcm16k, pcm, _use_volc)
+                if _use_volc and results:
                     _city = (db.get_setting("amap_default_city", "") or "").strip()
                     _hws = []
                     try:
