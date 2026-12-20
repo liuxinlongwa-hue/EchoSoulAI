@@ -3262,6 +3262,9 @@ async def ota_endpoint(request: Request):
     ws_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.hostname or "").strip()
     auto_ws_url = f"{ws_proto}://{ws_host}/ws" if ws_host else f"{ws_proto}://{request.url.hostname}:8090/ws"
     ws_url = (db.get_setting("public_ws_url", "") or "").strip() or auto_ws_url
+    # 若当前经 HTTPS 反代访问且保存的还是旧 ws://，自动升级为 wss:// 防止 ESP32 被 301 重定向卡住
+    if ws_proto == "wss" and ws_url.startswith("ws://"):
+        ws_url = "wss://" + ws_url[5:]
     now_ms = int(dt.datetime.now().timestamp() * 1000)
 
     # 未绑定设备返回 6 位验证码，供用户在平台输入绑定

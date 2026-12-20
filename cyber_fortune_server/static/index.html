@@ -779,7 +779,8 @@
               </div>
               <div style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
                 <button class="btn sm" onclick="downloadCustomFirmware()">一键生成并下载专属固件 (.bin)</button>
-                <span style="font-size:11.5px;color:var(--muted);">自动把当前域名 OTA 地址写入固件并重算校验和 · 刷写偏移 <code>0x10000</code></span>
+                <button class="btn secondary sm" onclick="flashFirmwareWebSerial()">网页在线刷入 ESP32（Web Serial）</button>
+                <span id="web-flash-status" style="font-size:11.5px;color:var(--muted);">Chrome / Edge 插上 USB 即可直刷 · 偏移 <code>0x10000</code></span>
               </div>
             </div>
             <div class="grid-2">
@@ -1372,6 +1373,58 @@
       } catch (e) { toast(e.message, true); }
     }
 
+    async function flashFirmwareWebSerial() {
+      const st = document.getElementById('web-flash-status');
+      const setSt = (msg) => { if (st) st.textContent = msg; };
+      if (!('serial' in navigator)) {
+        toast('请使用 Chrome 或 Edge 浏览器打开（支持 Web Serial）', true);
+        return;
+      }
+      const ota = (document.getElementById('sec-ota-url')?.textContent || '').trim();
+      if (!ota || ota === '-') { toast('未检测到 OTA 地址', true); return; }
+      try {
+        setSt('1/4 正在生成专属固件…');
+        const res = await fetch('/api/firmware/download?ota_url=' + encodeURIComponent(ota), { credentials: 'include' });
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          setSt(j.detail || '生成固件失败');
+          toast(j.detail || '生成固件失败', true);
+          return;
+        }
+        const fwBytes = new Uint8Array(await res.arrayBuffer());
+        setSt('2/4 请在浏览器弹窗中选择 ESP32-S3 串口…');
+        const port = await navigator.serial.requestPort();
+        setSt('3/4 正在加载 esptool-js 并连接芯片…');
+        const { ESPLoader, Transport } = await import('https://unpkg.com/esptool-js@0.4.3/bundle.js');
+        const transport = new Transport(port, true);
+        const esploader = new ESPLoader({ transport, baudrate: 460800 });
+        await esploader.main();
+        let binStr = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < fwBytes.length; i += chunk) {
+          binStr += String.fromCharCode.apply(null, fwBytes.subarray(i, i + chunk));
+        }
+        setSt('4/4 正在刷入专属固件 (0%)…');
+        await esploader.writeFlash({
+          fileArray: [{ data: binStr, address: 0x10000 }],
+          flashSize: 'keep',
+          eraseAll: false,
+          compress: true,
+          reportProgress: (_i, written, total) => {
+            const pct = Math.min(100, Math.round((written / Math.max(1, total)) * 100));
+            setSt(`4/4 正在刷入专属固件 (${pct}%)…`);
+          },
+        });
+        await esploader.hardReset();
+        await transport.disconnect();
+        setSt('刷入完成！设备正在重启连网。');
+        toast('专属固件刷入成功！');
+      } catch (e) {
+        const msg = e?.message || String(e);
+        setSt('刷入未完成：' + msg);
+        toast('刷入未完成：' + msg, true);
+      }
+    }
     async function downloadCustomFirmware() {
       const ota = (document.getElementById('sec-ota-url')?.textContent || '').trim();
       if (!ota || ota === '-') { toast('未检测到 OTA 地址', true); return; }
@@ -1416,7 +1469,11 @@
       const wsEl = document.getElementById('sec-ws-url');
       const otaEl = document.getElementById('sec-ota-url');
       const baseEl = document.getElementById('sec-base-url');
-      if (wsEl) wsEl.textContent = (publicWs || '').trim() || autoWs;
+      let finalWs = (publicWs || '').trim() || autoWs;
+      if (location.protocol === 'https:' && finalWs.startsWith('ws://')) {
+        finalWs = 'wss://' + finalWs.slice(5);
+      }
+      if (wsEl) wsEl.textContent = finalWs;
       if (otaEl) otaEl.textContent = base + '/ota/';
       if (baseEl) baseEl.textContent = base;
     }
