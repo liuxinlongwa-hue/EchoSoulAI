@@ -105,33 +105,72 @@ flowchart LR
 
 ---
 
-## ⚡ 快速开始
+## ⚡ 快速开始（宝塔面板 / Linux 一键部署）
 
-### 1. 安装依赖
+### 方式一：一行脚本全自动部署（推荐，适配 2C2G）
+
+在宝塔面板（或任意 Linux 服务器）**终端**执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuxinlongwa-hue/EchoSoulAI/main/scripts/install_baota.sh | bash
+```
+
+脚本会自动完成：
+1. 安装系统依赖（`ffmpeg` / `libopus` / `python3-venv` / `git`）
+2. 拉取代码到 `/www/wwwroot/echosoul_ai` 并创建独立 `.venv` 安装 `requirements.txt`
+3. 自动下载 3 个轻量本地模型（`Silero VAD` + `SenseVoiceSmall int8` 228MB + `ERes2Net Large` 111MB）
+4. 自动创建 MySQL `echosoul_ai` 数据库与随机强密码用户，生成 `.env`（权限 `600`）
+5. 注册并启动 `systemd` 守护服务 `echosoul-ai`（监听 `127.0.0.1:8090`）
+
+#### 宝塔 Nginx 反向代理（支持语音 WebSocket `/ws`）
+
+1. 宝塔「网站」→ 添加站点（绑定域名）→「反向代理」目标 URL 填 `http://127.0.0.1:8090`
+2. 打开反向代理配置文件，在 `server { ... }` 内加入：
+   ```nginx
+   location /ws {
+       proxy_pass http://127.0.0.1:8090;
+       proxy_http_version 1.1;
+       proxy_set_header Upgrade $http_upgrade;
+       proxy_set_header Connection "upgrade";
+       proxy_set_header Host $host;
+       proxy_set_header X-Real-IP $remote_addr;
+       proxy_read_timeout 300s;
+       proxy_send_timeout 300s;
+   }
+   ```
+3. 「SSL」→ 一键申请 Let's Encrypt 证书并开启强制 HTTPS。
+4. 浏览器打开 `https://你的域名`，首次访问会自动弹出 **「初始化管理员账号」** 向导（账号 + 密码 + 确认密码），创建后永久锁定为单管理员模式。
+5. 进入 **「系统设置 → 硬件与安全」** 复制 **OTA 地址** 写入 ESP32，设备连网后屏幕会显示 **6 位数字配对码**，填入即可一键绑定或换绑唯一设备（1 账号 · 1 设备）。
+
+---
+
+### 方式二：手动安装启动
+
+#### 1. 安装依赖
 
 ```bash
 cd cyber_fortune_server
 pip install -r requirements.txt
 ```
 
-### 2. 准备 MySQL 8.4 与本地模型
+#### 2. 准备 MySQL 8.4 与本地模型
 
-- 启动 MySQL 8.4（默认连接 `127.0.0.1:3306`，库名 `echosoul_ai`，可通过环境变量 `MYSQL_HOST / MYSQL_PORT / MYSQL_USER / MYSQL_PASSWORD / MYSQL_DATABASE` 配置）。
-- 首次启动可通过环境变量设置初始管理员密码：`ADMIN_DEFAULT_PASSWORD=你的强密码`（未设置时会随机生成并在控制台打印一次）。
+- 启动 MySQL 8.4（默认连接 `127.0.0.1:3306`，库名 `echosoul_ai`，可通过环境变量 `MYSQL_HOST / MYSQL_PORT / MYSQL_USER / MYSQL_PASSWORD / MYSQL_DB` 配置）。
+- 首次启动不设置 `ADMIN_DEFAULT_PASSWORD` 时，打开网页会直接进入 **初始化管理员账号向导**（也可通过环境变量 `ADMIN_DEFAULT_PASSWORD` 静默创建）。
 - 将以下 ONNX 模型放入 `cyber_fortune_server/models/`：
   - `silero_vad.onnx`
-  - `sherpa-onnx-paraformer-zh-2024-03-09/`（`model.int8.onnx` + `tokens.txt`）
+  - `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/`（`model.int8.onnx` + `tokens.txt`）
   - `speaker_eres2net_large_zh.onnx`
 
-### 3. 启动服务
+#### 3. 启动服务
 
 ```bash
 python3 app.py
 ```
 
-访问 `http://127.0.0.1:8090` 登录后台，在 **「模型中心」** 填入 LLM API Key、TTS Key、高德 Key（可选）即可开始使用。
+访问 `http://127.0.0.1:8090` 完成管理员初始化，在 **「系统设置 → AI 与模型」** 填入 LLM API Key、TTS Key、高德 Key（可选）即可开始使用。
 
-### 4. 常用环境变量
+### 常用环境变量
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
