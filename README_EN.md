@@ -32,7 +32,8 @@
   - AI-inferred relationship tags (`colleague`, `classmate`, `online friend`, `partner`, etc.) with tiered privacy boundaries (`owner` / `family` / `friend`).
 - **Multi-Speaker Room Context**: 8-minute short-term speaker-attributed conversation buffer so the assistant knows whether it is chatting 1-on-1 or in a group room.
 - **Dynamic Chinese Wake Words (`ESP-SR MultiNet` + `pypinyin`)**: Type Chinese wake words in the web console; the backend converts them to tone-free pinyin, pushes them to ESP32 NVS, and automatically syncs the active persona name.
-- **Full-Duplex Barge-In & Voiceprint-Gated Anti-Echo**: `opuslib` in-memory decode + `Silero VAD` + **`Paraformer-zh int8`** local ASR + Google **WebRTC AEC3** + playback-window voiceprint gating (blocks speaker residual echoes while letting real speech interrupt instantly).
+- **Bidirectional Streaming TTS (Zero `ffmpeg`)**: Powered by Volcengine **Seed-TTS 3.0 WebSocket** (`tts_ws.py`) outputting 24kHz PCM straight into in-memory Opus + 16kHz AEC3 reference with a decoupled zero-drift pacer — measured first-audio latency as low as **`432ms`**, plus explicit `thinking: {"type": "disabled"}` for `deepseek-flash` (4× faster TTFT).
+- **4-State Live OLED Feedback**: `Listening` → `Hearing.` → `Thinking.` → `Speaking`.
 - **MCP Tool Ecosystem**:
   - Built-in **AMap (Gaode) official MCP** (weather, POI search, driving/walking/cycling/transit routes, plus browser GPS location capture).
   - Built-in **12306 train tickets**, **Chinese statutory holidays**, **free online music**, **RSS news**, **gold/FX**, and **live web search**.

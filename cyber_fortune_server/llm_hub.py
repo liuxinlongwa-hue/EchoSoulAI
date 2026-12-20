@@ -69,6 +69,9 @@ def _apply_thinking_depth(body: Dict[str, Any], provider: str, depth: str) -> No
     if d == "off":
         if provider == "qwen":
             body["enable_thinking"] = False
+        elif provider == "deepseek":
+            # DeepSeek V4.1-Flash 默认开启思考（会多出 ~800ms+ reasoning_tokens），显式关闭后直降到 ~265ms！
+            body["thinking"] = {"type": "disabled"}
         return
     if provider in ("openai", "gemini", "custom"):
         body["reasoning_effort"] = d
@@ -76,7 +79,7 @@ def _apply_thinking_depth(body: Dict[str, Any], provider: str, depth: str) -> No
         body["enable_thinking"] = True
         body["thinking_budget"] = {"low": 512, "medium": 1536, "high": 4096}.get(d, 1024)
     elif provider == "deepseek":
-        # DeepSeek 若使用 deepseek-reasoner，无需额外字段；普通 chat 自动忽略或兼容
+        body["thinking"] = {"type": "enabled"}
         if "reasoner" in str(body.get("model", "")):
             body.pop("temperature", None)
 

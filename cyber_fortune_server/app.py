@@ -28,6 +28,7 @@ import local_asr
 import music_player
 import speaker_id
 import tools_extra
+import tts_ws
 from personas_templates import (
     LANGUAGE_OPTIONS,
     LED_MODES,
@@ -48,7 +49,7 @@ STATIC_DIR = BASE_DIR / "static"
 FIXED_TTS_MODEL_ID = "doubao-seed-tts-3.0"
 FIXED_TTS_SAMPLE_RATE = 24000
 FIXED_TTS_BIT_RATE = 128000
-MAX_HISTORY_TURNS = 30
+MAX_HISTORY_TURNS = 12
 SESSION_DAYS = 7
 
 DIALECT_INSTRUCTION_MAP: Dict[str, str] = {
@@ -894,7 +895,7 @@ class WebRTCAecPipeline:
                 noise_suppression=True,
                 high_pass_filter=True,
                 auto_gain_control=True,
-                ns_level=2,
+                ns_level=1,
                 stream_delay_ms=stream_delay_ms,
             )
 
@@ -1431,7 +1432,14 @@ async def api_login(request: Request, response: Response):
         with conn.cursor() as cur:
             cur.execute("INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (%s, %s, %s, %s)",
                         (token, u["id"], exp, db.now_str()))
-    response.set_cookie("echosoul_token", token, httponly=True, samesite="lax", max_age=SESSION_DAYS * 86400)
+    response.set_cookie(
+        "echosoul_token",
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=(os.getenv("COOKIE_SECURE") == "1"),
+        max_age=SESSION_DAYS * 86400,
+    )
     return {"ok": True, "user": {"id": u["id"], "username": u["username"], "role": u["role"]}}
 
 
@@ -2690,7 +2698,7 @@ async def stream_persona_reply_and_speak(
     else:
         _room_scene_hint = f"\n【当前场景：单独聊天】此刻只有「{_cur_label}」一个人在跟你聊。"
     _room_hist_lines = []
-    for _t in _room_turns[-16:]:
+    for _t in _room_turns[-8:]:
         if _t.get("role") == "user":
             _room_hist_lines.append(f"{_t.get('label', '说话人')}：{_t.get('text', '')}")
         else:
@@ -2831,7 +2839,7 @@ async def stream_persona_reply_and_speak(
                         if ch in "。！？；\n":
                             cut = i + 1
                             break
-                        if not full_reply_parts and ch == "，" and i >= 8:
+                        if not full_reply_parts and ch in "，、" and i >= 3:
                             cut = i + 1
                             break
                     if cut <= 0:
@@ -2863,31 +2871,135 @@ async def stream_persona_reply_and_speak(
             await sent_queue.put(None)
 
     producer_task = asyncio.create_task(llm_producer())
+    _tts_key = (db.get_setting("tts_api_key", "") or "").strip()
+    _use_ws_tts = bool(tts_ws.is_available() and _tts_key)
     try:
-        await ws.send_text(json.dumps({"type": "llm", "emotion": "thinking", "text": "思考中"}))
-        while True:
-            seg = await sent_queue.get()
-            if seg is None or not speaking_flag["active"]:
-                break
-            if not started_tts:
-                started_tts = True
-                await ws.send_text(json.dumps({"type": "llm", "emotion": sync_emotion, "text": "回应中"}))
-                if sync_led:
+        await ws.send_text(json.dumps({"type": "llm", "emotion": "thinking", "text": "思考中..."}))
+        if _use_ws_tts:
+            _base_inst = [s.strip() for s in re.split(r"[,，、；;]", (persona.get("instructions") or "")) if s.strip()]
+            _lang = (persona.get("language_code") or "auto").strip()
+            _inst_all = list(_base_inst)
+            if _lang in DIALECT_INSTRUCTION_MAP and DIALECT_INSTRUCTION_MAP[_lang] not in _inst_all:
+                _inst_all.insert(0, DIALECT_INSTRUCTION_MAP[_lang])
+            for _ex in (tts_inst or []):
+                if _ex and _ex not in _inst_all:
+                    _inst_all.append(_ex)
+            _tts_sess = tts_ws.SeedTtsBidirectionSession(
+                api_key=_tts_key,
+                voice_id=persona.get("voice_id") or "multi_female_xiaohe_taiwan_v3_uranus_bigtts",
+                language_code=_lang,
+                speed=float(persona.get("speed") or 1.0),
+                volume=float(persona.get("volume") or 1.0),
+                pitch=int(persona.get("pitch") or 0),
+                instructions=_inst_all,
+            )
+            try:
+                await _tts_sess.connect()
+                async def _ws_sender():
+                    nonlocal started_tts
                     try:
-                        await ws.send_text(json.dumps({"type": "control", "led_mode": sync_led}))
+                        while True:
+                            seg = await sent_queue.get()
+                            if seg is None:
+                                await _tts_sess.finish_input()
+                                break
+                            if not speaking_flag["active"]:
+                                await _tts_sess.interrupt()
+                                break
+                            if not started_tts:
+                                started_tts = True
+                                await ws.send_text(json.dumps({"type": "llm", "emotion": sync_emotion, "text": "回应中"}))
+                                if sync_led:
+                                    try:
+                                        await ws.send_text(json.dumps({"type": "control", "led_mode": sync_led}))
+                                    except Exception:
+                                        pass
+                                await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
+                            await ws.send_text(json.dumps({"type": "tts", "state": "sentence_start", "text": seg}))
+                            await _tts_sess.send_text(seg)
                     except Exception:
-                        pass
-                await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
-            await ws.send_text(json.dumps({"type": "tts", "state": "sentence_start", "text": seg}))
-            mp3_bytes = await call_volcengine_tts(seg, persona=persona, encoding="mp3", extra_instructions=tts_inst)
-            if not speaking_flag["active"]:
-                break
-            packets, ref_pcm = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, mp3_bytes)
-            if first_audio_ms == 0.0:
-                first_audio_ms = (time.monotonic() - t0) * 1000
-                print(f"[PERF-STREAM] first_sent={first_sent_ms:.0f}ms first_audio={first_audio_ms:.0f}ms")
-            record_spoken_text(speaking_flag, seg, duration_sec=len(packets) * 0.06)
-            await send_opus_stream(ws, packets, speaking_flag, ref_pcm16k=ref_pcm)
+                        await _tts_sess.interrupt()
+
+                async def _ws_receiver():
+                    nonlocal first_audio_ms
+                    _out_q: asyncio.Queue = asyncio.Queue()
+                    _frame_sec = 0.06
+                    _prebuf = 3
+
+                    async def _reader():
+                        try:
+                            async for pkts, ref_pcm in _tts_sess.iter_opus_frames(lambda: speaking_flag["active"]):
+                                if not speaking_flag["active"]:
+                                    break
+                                if pkts:
+                                    _now_t = time.monotonic()
+                                    _base_t = max(speaking_flag.get("playback_until", 0.0), _now_t)
+                                    speaking_flag["playback_until"] = _base_t + len(pkts) * _frame_sec
+                                    await _out_q.put((pkts, ref_pcm))
+                        finally:
+                            await _out_q.put(None)
+
+                    async def _pacer():
+                        nonlocal first_audio_ms
+                        aec_obj = speaking_flag.get("aec")
+                        start_t = 0.0
+                        sent_idx = 0
+                        while True:
+                            item = await _out_q.get()
+                            if item is None or not speaking_flag["active"]:
+                                break
+                            pkts, ref_pcm = item
+                            if aec_obj is not None and aec_obj.enabled and ref_pcm:
+                                aec_obj.push_far_pcm16k(ref_pcm)
+                            for p in pkts:
+                                if not speaking_flag["active"]:
+                                    break
+                                if first_audio_ms == 0.0:
+                                    first_audio_ms = (time.monotonic() - t0) * 1000
+                                    print(f"[PERF-TTS-WS] first_sent={first_sent_ms:.0f}ms first_audio={first_audio_ms:.0f}ms")
+                                    start_t = time.monotonic()
+                                try:
+                                    await ws.send_bytes(p)
+                                except Exception:
+                                    return
+                                sent_idx += 1
+                                if sent_idx > _prebuf:
+                                    target = start_t + (sent_idx - _prebuf) * _frame_sec
+                                    delay = target - time.monotonic()
+                                    if delay > 0:
+                                        await asyncio.sleep(delay)
+
+                    await asyncio.gather(_reader(), _pacer())
+
+                await asyncio.gather(_ws_sender(), _ws_receiver())
+            except Exception as ws_exc:
+                print(f"[TTS-WS FALLBACK] {ws_exc}")
+                await _tts_sess.interrupt()
+                _use_ws_tts = False
+        if not _use_ws_tts:
+            while True:
+                seg = await sent_queue.get()
+                if seg is None or not speaking_flag["active"]:
+                    break
+                if not started_tts:
+                    started_tts = True
+                    await ws.send_text(json.dumps({"type": "llm", "emotion": sync_emotion, "text": "回应中"}))
+                    if sync_led:
+                        try:
+                            await ws.send_text(json.dumps({"type": "control", "led_mode": sync_led}))
+                        except Exception:
+                            pass
+                    await ws.send_text(json.dumps({"type": "tts", "state": "start"}))
+                await ws.send_text(json.dumps({"type": "tts", "state": "sentence_start", "text": seg}))
+                mp3_bytes = await call_volcengine_tts(seg, persona=persona, encoding="mp3", extra_instructions=tts_inst)
+                if not speaking_flag["active"]:
+                    break
+                packets, ref_pcm = await asyncio.to_thread(mp3_to_opus_and_ref_pcm16k, mp3_bytes)
+                if first_audio_ms == 0.0:
+                    first_audio_ms = (time.monotonic() - t0) * 1000
+                    print(f"[PERF-STREAM] first_sent={first_sent_ms:.0f}ms first_audio={first_audio_ms:.0f}ms")
+                record_spoken_text(speaking_flag, seg, duration_sec=len(packets) * 0.06)
+                await send_opus_stream(ws, packets, speaking_flag, ref_pcm16k=ref_pcm)
     except (asyncio.CancelledError, RuntimeError):
         pass
     except Exception as exc:
@@ -3050,6 +3162,7 @@ async def handle_user_utterance(
     print(f"[ASR] {user_text}")
     try:
         await ws.send_text(json.dumps({"type": "stt", "text": user_text}))
+        await ws.send_text(json.dumps({"type": "llm", "emotion": "thinking", "text": "思考中..."}))
     except Exception:
         return
 
@@ -3207,8 +3320,8 @@ async def xiaozhi_ws(ws: WebSocket):
     async def run_local_xiaozhi_asr_loop():
         """小智同款本地极速管线：opuslib 内存直解 + WebRTC AEC3 + Silero VAD + SenseVoiceSmall（含情绪/咳嗽感知）。"""
         nonlocal active_reply_task
-        session = local_asr.LocalVadAsrSession(threshold=0.38, min_silence_sec=0.68)
-        print(f"[LOCAL ASR] Active: opuslib + WebRTC AEC3 + Silero VAD (0.38/0.68s) + {local_asr.get_active_engine()}")
+        session = local_asr.LocalVadAsrSession(threshold=0.25, min_silence_sec=0.36)
+        print(f"[LOCAL ASR] Active: opuslib + WebRTC AEC3(NS=1) + Silero VAD (0.25/0.36s) + {local_asr.get_active_engine()}")
         try:
             while True:
                 pkt = await audio_queue.get()
@@ -3226,6 +3339,24 @@ async def xiaozhi_ws(ws: WebSocket):
                     continue
 
                 results = await asyncio.to_thread(session.feed_pcm16k, pcm)
+                # 实时语音状态反馈：刚检测到你开口说话时，立刻把屏幕切到「正在听...」
+                try:
+                    _vad_now = bool(session.vad and session.vad.is_speech_detected())
+                except Exception:
+                    _vad_now = False
+                if _vad_now and not speaking_flag.get("vad_speaking") and not speaking_flag["active"]:
+                    speaking_flag["vad_speaking"] = True
+                    try:
+                        await ws.send_text(json.dumps({"type": "llm", "emotion": "happy", "text": "正在听..."}))
+                    except Exception:
+                        pass
+                elif not _vad_now and speaking_flag.get("vad_speaking"):
+                    speaking_flag["vad_speaking"] = False
+                    if not results and not speaking_flag["active"]:
+                        try:
+                            await ws.send_text(json.dumps({"type": "llm", "emotion": "neutral", "text": "聆听中..."}))
+                        except Exception:
+                            pass
                 for item in results:
                     text = (item.get("text") or "").strip()
                     asr_ms = float(item.get("ms") or 0)
@@ -3282,10 +3413,8 @@ async def xiaozhi_ws(ws: WebSocket):
                         if aec_obj is not None:
                             aec_obj.report_echo_leak()
                         continue
-                    # 播放/尾音窗口内的“声纹门控打断”（最稳防回声/防自言自语方案）：
-                    # 实测 AI 喇叭残余漏音得分仅 0.01~0.10，真人声纹得分 0.44~0.65。
-                    # 播放中或刚停播 0.8s 内，只有真人声纹达标 (>=0.32)、或明确打断词/控制指令才允许打断！
-                    _in_pb_win = speaking_flag["active"] or time.monotonic() <= speaking_flag.get("playback_until", 0.0) + 0.8
+                    # 播放/尾音窗口内的“声纹门控打断”（+1.6s 覆盖 Wi-Fi 抖动与喇叭播放缓冲排空）
+                    _in_pb_win = speaking_flag["active"] or time.monotonic() <= speaking_flag.get("playback_until", 0.0) + 1.6
                     if (
                         _in_pb_win
                         and (not is_ctrl_cmd)

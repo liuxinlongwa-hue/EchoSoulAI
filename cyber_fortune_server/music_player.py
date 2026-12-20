@@ -60,10 +60,21 @@ async def fetch_song_bytes(query: str) -> Tuple[str, str, bytes]:
             if not sid:
                 continue
             try:
-                dl = await client.get(f"https://music.163.com/song/media/outer/url?id={sid}.mp3", timeout=15.0)
-                ctype = (dl.headers.get("content-type") or "").lower()
-                if dl.status_code == 200 and len(dl.content) > 60_000 and "text/html" not in ctype:
-                    return name, artists or "网络曲库", dl.content
+                async with client.stream("GET", f"https://music.163.com/song/media/outer/url?id={sid}.mp3", timeout=15.0) as dl:
+                    ctype = (dl.headers.get("content-type") or "").lower()
+                    if dl.status_code != 200 or "text/html" in ctype:
+                        continue
+                    clen = int(dl.headers.get("content-length") or 0)
+                    if clen > 12 * 1024 * 1024:
+                        continue
+                    buf = bytearray()
+                    async for chunk in dl.aiter_bytes(65536):
+                        buf.extend(chunk)
+                        if len(buf) > 12 * 1024 * 1024:
+                            buf.clear()
+                            break
+                    if len(buf) > 60_000:
+                        return name, artists or "网络曲库", bytes(buf)
             except Exception:
                 continue
 

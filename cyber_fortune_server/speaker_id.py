@@ -60,7 +60,7 @@ def _get_extractor():
     if _EXTRACTOR is None and is_available():
         cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
             model=str(SPEAKER_MODEL_PATH),
-            num_threads=int(os.getenv("SPEAKER_THREADS", "1")),
+            num_threads=int(os.getenv("SPEAKER_THREADS", "2")),
             provider="cpu",
         )
         _EXTRACTOR = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)

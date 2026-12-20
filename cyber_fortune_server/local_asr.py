@@ -140,7 +140,7 @@ class LocalVadAsrSession:
             cfg.silero_vad.model = str(VAD_MODEL_PATH)
             cfg.silero_vad.threshold = threshold
             cfg.silero_vad.min_silence_duration = min_silence_sec
-            cfg.silero_vad.min_speech_duration = 0.18
+            cfg.silero_vad.min_speech_duration = 0.12
             cfg.silero_vad.max_speech_duration = 25.0
             cfg.sample_rate = 16000
             self.vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
@@ -168,7 +168,7 @@ class LocalVadAsrSession:
                 seg = self.vad.front
                 seg_samples = np.array(seg.samples, dtype=np.float32) if seg.samples is not None else np.empty(0, dtype=np.float32)
                 self.vad.pop()
-                if seg_samples.size < 4000:  # <250ms 杂音忽略
+                if seg_samples.size < 3200:  # <200ms 杂音忽略
                     continue
                 t0 = time.monotonic()
                 with _DECODE_SEM:
