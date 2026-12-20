@@ -22,7 +22,7 @@
 
 ## ✨ 项目简介
 
-**EchoSoul AI（回响灵）** 是一套面向 **ESP32-S3** 的完整开源 AI 语音机器人自托管平台（兼容 `xiaozhi-esp32` 协议）。  
+**EchoSoul AI（回响灵）** 是一套面向 **ESP32-S3** 的完整开源 AI 语音机器人自托管平台（基于 WebSocket + Opus 双向实时音频协议）。  
 相比单一的“语音问答盒子”，EchoSoul AI 专注打造**真正像人一样、能听懂谁在说话、知道谁和谁在一起、能自然打断不自言自语、还能动态挂载外部工具**的长期语音伙伴，并且对 **2C2G 低配云服务器** 做了轻量化与并发控制优化。
 
 ---
@@ -83,7 +83,7 @@ flowchart LR
 | 层级 | 技术选型 |
 | --- | --- |
 | **硬件终端** | ESP32-S3 N16R8（16MB Flash / 8MB PSRAM）、INMP441 麦克风、MAX98357A 功放、1.3" SH1106 OLED、WS2812 RGB |
-| **固件端** | ESP-IDF、`xiaozhi-esp32`、Espressif `ESP-SR MultiNet`（动态 NVS 中文唤醒词）、LVGL 9（16 套动态表盘/表情） |
+| **固件端** | ESP-IDF、C++、Espressif `ESP-SR MultiNet`（动态 NVS 中文唤醒词）、LVGL 9（16 套动态表盘/表情） |
 | **后端服务** | Python 3.10+、FastAPI、Uvicorn、httpx Keep-Alive 连接池、WebSockets |
 | **语音与声纹** | `opuslib`、`pywebrtc-audio` (AEC3/NS/AGC)、`sherpa-onnx` (`Silero VAD` + `Paraformer-zh int8` + `ERes2Net Large zh-cn`)、`pypinyin` |
 | **大模型与合成** | DeepSeek（默认 `deepseek-flash`）、通义千问 Qwen、OpenAI、Google Gemini、自定义 OpenAI 兼容端点、Volcengine Seed-TTS 3.0 |
@@ -145,7 +145,7 @@ python3 app.py
 
 ## 🏷️ 开源标签 / GitHub Topics 建议
 
-`esp32-s3` · `voice-assistant` · `ai-companion` · `xiaozhi` · `speaker-recognition` · `eres2net` · `paraformer` · `sherpa-onnx` · `webrtc-aec` · `full-duplex` · `mcp` · `model-context-protocol` · `fastapi` · `mysql` · `deepseek` · `tts` · `chinese-ai` · `self-hosted` · `open-source`
+`esp32-s3` · `voice-assistant` · `ai-companion` · `speaker-recognition` · `eres2net` · `paraformer` · `sherpa-onnx` · `webrtc-aec` · `full-duplex` · `mcp` · `model-context-protocol` · `fastapi` · `mysql` · `deepseek` · `tts` · `chinese-ai` · `self-hosted` · `open-source`
 
 ---
 

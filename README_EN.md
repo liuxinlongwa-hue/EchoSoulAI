@@ -22,7 +22,7 @@
 
 ## Overview
 
-**EchoSoul AI** is a complete self-hosted voice-AI platform designed for **ESP32-S3** hardware (compatible with the `xiaozhi-esp32` protocol). It goes beyond single-turn Q&A by knowing **who is speaking**, remembering **multi-person room conversations**, preventing **self-interrupting echo loops**, and plugging into live **Model Context Protocol (MCP)** tools — all tuned to run comfortably on a **2C2G CPU cloud server**.
+**EchoSoul AI** is a complete self-hosted voice-AI platform designed for **ESP32-S3** hardware over real-time bidirectional WebSocket + Opus audio. It goes beyond single-turn Q&A by knowing **who is speaking**, remembering **multi-person room conversations**, preventing **self-interrupting echo loops**, and plugging into live **Model Context Protocol (MCP)** tools — all tuned to run comfortably on a **2C2G CPU cloud server**.
 
 ## Key Features
 
@@ -55,7 +55,7 @@ Open `http://127.0.0.1:8090`, configure your LLM API key (e.g., `deepseek-flash`
 ## Tech Stack
 
 - **Hardware**: ESP32-S3 N16R8, INMP441 I2S mic, MAX98357A amp, 1.3" SH1106 OLED, WS2812 RGB LED.
-- **Firmware**: ESP-IDF, `xiaozhi-esp32`, `ESP-SR MultiNet`, LVGL 9 (16 live OLED styles).
+- **Firmware**: ESP-IDF, C++, `ESP-SR MultiNet`, LVGL 9 (16 live OLED styles).
 - **Backend**: Python 3.10+, FastAPI, Uvicorn, `httpx`, WebSockets, MySQL 8.4 (pooled).
 - **Speech AI**: `sherpa-onnx`, `Silero VAD`, `Paraformer-zh int8`, `ERes2Net Large zh-cn`, `opuslib`, `pywebrtc-audio`, `pypinyin`.
 - **LLM & TTS**: DeepSeek (`deepseek-flash`), Qwen, OpenAI, Gemini, Volcengine Seed-TTS 3.0.
