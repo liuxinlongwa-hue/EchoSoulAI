@@ -101,8 +101,14 @@ async def recognize_pcm16k(api_key: str, pcm16k_bytes: bytes, timeout_sec: float
     }
     init_req = {
         "user": {"uid": "echosoul"},
-        "audio": {"format": "pcm", "rate": 16000, "bits": 16, "channel": 1},
-        "request": {"model_name": "bigmodel", "enable_itn": True, "enable_punc": True},
+        "audio": {"format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1},
+        "request": {
+            "model_name": "bigmodel",
+            "enable_itn": True,
+            "enable_punc": True,
+            "enable_ddc": True,       # 语义顺滑：自动过滤口语磕巴、重复词和无意义语气词
+            "show_utterances": True,  # 返回分句详情与元数据
+        },
     }
     last_text = ""
     async with websockets.connect(SAUC_URL, additional_headers=headers, open_timeout=5, max_size=4 * 1024 * 1024) as ws:
