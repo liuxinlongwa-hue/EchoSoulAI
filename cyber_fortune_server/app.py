@@ -3840,6 +3840,9 @@ async def stream_persona_reply_and_speak(
                 volume=_eff_volume,
                 pitch=int(persona.get("pitch") or 0),
                 instructions=_inst_all,
+                pcm_gain=0.40 if _is_whisper_mode else tts_ws.SOFT_GAIN,
+                dialect_boost=(_lang in DIALECT_INSTRUCTION_MAP),
+                fidelity_boost=True,
             )
             try:
                 await _tts_sess.connect()

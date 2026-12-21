@@ -72,6 +72,9 @@ class SeedTtsBidirectionSession:
         volume: float = 1.0,
         pitch: int = 0,
         instructions: Optional[List[str]] = None,
+        pcm_gain: float = SOFT_GAIN,
+        dialect_boost: bool = False,
+        fidelity_boost: bool = True,
     ):
         self.api_key = (api_key or "").strip()
         self.voice_id = urllib.parse.quote((voice_id or "multi_female_xiaohe_taiwan_v3_uranus_bigtts").strip(), safe="")
@@ -80,6 +83,9 @@ class SeedTtsBidirectionSession:
         self.volume = max(0.5, min(2.0, float(volume)))
         self.pitch = max(-12, min(12, int(pitch)))
         self.instructions = list(instructions or [])
+        self.pcm_gain = max(0.15, min(1.0, float(pcm_gain)))
+        self.dialect_boost = bool(dialect_boost)
+        self.fidelity_boost = bool(fidelity_boost)
         self.url = f"wss://voice.cn-beijing.volces.com/api/v3/text-to-speech/{self.voice_id}/streaming-input"
         self.ws: Optional[Any] = None
         self._enc = opuslib.Encoder(SAMPLE_RATE_OUT, 1, opuslib.APPLICATION_AUDIO) if _HAS_OPUSLIB else None
@@ -103,6 +109,8 @@ class SeedTtsBidirectionSession:
                 "speed": self.speed,
                 "volume": self.volume,
                 "pitch": self.pitch,
+                "fidelity_boost": self.fidelity_boost,
+                "dialect_boost": self.dialect_boost,
                 "instructions": self.instructions,
             },
             "enable_inline_tag": True,
@@ -144,7 +152,7 @@ class SeedTtsBidirectionSession:
         while len(self._pcm_buf) >= FRAME_BYTES_24K:
             raw = bytes(self._pcm_buf[:FRAME_BYTES_24K])
             del self._pcm_buf[:FRAME_BYTES_24K]
-            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) * SOFT_GAIN
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) * self.pcm_gain
             arr_i16 = np.clip(arr, -32768, 32767).astype(np.int16)
             packets.append(self._enc.encode(arr_i16.tobytes(), FRAME_SAMPLES_24K))
             ref_parts.append(_pcm24k_to_16k(arr_i16))
@@ -152,7 +160,7 @@ class SeedTtsBidirectionSession:
             pad_len = FRAME_BYTES_24K - len(self._pcm_buf)
             raw = bytes(self._pcm_buf) + b"\x00" * pad_len
             self._pcm_buf.clear()
-            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) * SOFT_GAIN
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) * self.pcm_gain
             arr_i16 = np.clip(arr, -32768, 32767).astype(np.int16)
             packets.append(self._enc.encode(arr_i16.tobytes(), FRAME_SAMPLES_24K))
             ref_parts.append(_pcm24k_to_16k(arr_i16))
