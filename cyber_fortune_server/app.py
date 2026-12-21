@@ -1222,7 +1222,7 @@ class WebRTCAecPipeline:
                 noise_suppression=True,
                 high_pass_filter=True,
                 auto_gain_control=True,
-                ns_level=int(os.getenv("AEC_NS_LEVEL", "0")),
+                ns_level=int(os.getenv("AEC_NS_LEVEL", "1")),
                 stream_delay_ms=stream_delay_ms,
             )
 
@@ -4335,10 +4335,10 @@ async def xiaozhi_ws(ws: WebSocket):
     async def run_local_xiaozhi_asr_loop():
         """小智同款本地极速管线：opuslib 内存直解 + WebRTC AEC3 + Silero VAD + SenseVoiceSmall（含情绪/咳嗽感知）。"""
         nonlocal active_reply_task
-        _vad_th = float(os.getenv("VAD_THRESHOLD", "0.18"))
+        _vad_th = float(os.getenv("VAD_THRESHOLD", "0.24"))
         _vad_sil = float(os.getenv("VAD_MIN_SILENCE_SEC", "0.26"))
         _mic_gain = float(os.getenv("MIC_GAIN", "1.6"))
-        _ns_lvl = int(os.getenv("AEC_NS_LEVEL", "0"))
+        _ns_lvl = int(os.getenv("AEC_NS_LEVEL", "1"))
         session = local_asr.LocalVadAsrSession(threshold=_vad_th, min_silence_sec=_vad_sil)
         print(f"[LOCAL ASR] Active: opuslib + WebRTC AEC3(NS={_ns_lvl}, gain={_mic_gain:.2f}x) + Silero VAD ({_vad_th:.2f}/{_vad_sil:.2f}s) + {local_asr.get_active_engine()}")
         try:
@@ -4396,8 +4396,21 @@ async def xiaozhi_ws(ws: WebSocket):
                     _vad_now = False
                 if _vad_now and not speaking_flag.get("vad_speaking") and not speaking_flag["active"]:
                     speaking_flag["vad_speaking"] = True
+                    speaking_flag["vad_speaking_since"] = time.monotonic()
                     try:
                         await ws.send_text(json.dumps({"type": "llm", "emotion": "happy", "text": "正在听..."}))
+                    except Exception:
+                        pass
+                elif (
+                    _vad_now
+                    and speaking_flag.get("vad_speaking")
+                    and not results
+                    and not speaking_flag["active"]
+                    and (time.monotonic() - float(speaking_flag.get("vad_speaking_since") or 0.0) > 8.0)
+                ):
+                    speaking_flag["vad_speaking"] = False
+                    try:
+                        await ws.send_text(json.dumps({"type": "llm", "emotion": "neutral", "text": "聆听中..."}))
                     except Exception:
                         pass
                 elif not _vad_now and speaking_flag.get("vad_speaking"):
