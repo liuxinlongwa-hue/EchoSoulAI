@@ -168,6 +168,40 @@ def is_barge_in_keyword(text: str) -> bool:
     return any(k in text for k in kws)
 
 
+async def check_semantic_barge_in(text: str, last_spoken: str, user_id: Optional[int]) -> bool:
+    """轻量语义打断判定（不依赖死词表）：仅在播报窗口内、且未通过声纹门控时触发；
+    用极快 LLM 读首字母 Y/N（<=1.2s 超时），判断是真人想打断/插话/下指令，还是回声残片/随口附和。"""
+    if os.getenv("SEMANTIC_BARGE_IN", "1") == "0":
+        return False
+    try:
+        llm_cfg = db.get_active_llm(user_id)
+        if not llm_cfg:
+            return False
+        sys_p = (
+            "你是实时语音打断分类器。AI 正在播报，麦克风收到一段语音。"
+            "如果是真人明显想打断、喊停、插话、追问、换话题或下指令，输出 Y；"
+            "如果是喇叭回声、截断残片、乱码或无意义附和（如嗯/哦/对/哈哈），输出 N。"
+            "严格只输出一个字母：Y 或 N。"
+        )
+        usr_p = f"AI 正在说：「{(last_spoken or '')[:80]}」\n麦克风收到：「{text[:60]}」"
+        out = ""
+        async def _ask():
+            nonlocal out
+            async for d in llm_hub.chat_completion_stream(
+                llm_cfg, [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}]
+            ):
+                out += d
+                if out.strip():
+                    break
+        await asyncio.wait_for(_ask(), timeout=1.2)
+        ans = out.strip().upper()[:1]
+        print(f"[SEMANTIC-BARGE] '{text}' -> {ans or 'TIMEOUT'}")
+        return ans == "Y"
+    except Exception as exc:
+        print(f"[SEMANTIC-BARGE WARN] {exc}")
+        return False
+
+
 def detect_sleep_intent(text: str) -> bool:
     t = text.strip()
     kws = (
@@ -4585,20 +4619,35 @@ async def xiaozhi_ws(ws: WebSocket):
                         and (not is_ctrl_cmd)
                         and (not is_barge_in_keyword(text))
                     ):
-                        # 无已录入声纹时：播报期间短句/低置信度语音直接视为疑似回声拦截，必须说明确的打断词（停/闭嘴/等一下）才打断，确保零声纹也稳如泰山
-                        if (not speaker_id.is_available()) or len(speaker_id.list_speakers()) == 0:
-                            if len(clean_t) < 6:
-                                print(f"[ECHO-NO-VP BLOCKED] {text}")
+                        _vp_passed = (
+                            speaker_id.is_available()
+                            and len(speaker_id.list_speakers()) > 0
+                            and _sp_matched
+                            and (_sp_score >= 0.48)
+                        )
+                        if not _vp_passed:
+                            # 优先走「轻量语义打断」：不靠死词表，理解任意自然插话/喊停/换话题
+                            _dev_sb = db_get_device(device_mac)
+                            _uid_sb = int(_dev_sb.get("user_id") or 1) if _dev_sb else 1
+                            _allow_barge = False
+                            if len(clean_t) >= 2:
+                                _allow_barge = await check_semantic_barge_in(
+                                    text,
+                                    speaking_flag.get("last_spoken_text") or "",
+                                    _uid_sb,
+                                )
+                            if not _allow_barge:
+                                if (not speaker_id.is_available()) or len(speaker_id.list_speakers()) == 0:
+                                    print(f"[ECHO-NO-VP BLOCKED] {text}")
+                                else:
+                                    print(f"[ECHO-VP BLOCKED] score={_sp_score:.2f} {text}")
+                                    _blk_cnt = speaking_flag.get("vp_block_count", 0) + 1
+                                    speaking_flag["vp_block_count"] = _blk_cnt
+                                    if _blk_cnt % 3 == 0:
+                                        aec_obj = speaking_flag.get("aec")
+                                        if aec_obj is not None:
+                                            aec_obj.report_echo_leak()
                                 continue
-                        elif (not _sp_matched) or (_sp_score < 0.48):
-                            print(f"[ECHO-VP BLOCKED] score={_sp_score:.2f} {text}")
-                            _blk_cnt = speaking_flag.get("vp_block_count", 0) + 1
-                            speaking_flag["vp_block_count"] = _blk_cnt
-                            if _blk_cnt % 3 == 0:
-                                aec_obj = speaking_flag.get("aec")
-                                if aec_obj is not None:
-                                    aec_obj.report_echo_leak()
-                            continue
                     # 已通过全部回声/漏音过滤后：若是未录入的真人正常说话，自动聚类为 temp_1/temp_2...，供聊熟后询问并自主入库
                     # 排除非语音事件（咳嗽/喷嚏/哭笑）及纯笑声/语气词（如“嘿嘿嘿嘿嘿”“哈哈”），避免误建新陌生人
                     _is_laughter_only = bool(re.fullmatch(r"[哈嘿嘻呵呜啊哦嗯噢唔呃哼呀哎]+", clean_t or ""))
