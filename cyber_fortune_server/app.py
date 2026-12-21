@@ -4336,10 +4336,11 @@ async def xiaozhi_ws(ws: WebSocket):
         """小智同款本地极速管线：opuslib 内存直解 + WebRTC AEC3 + Silero VAD + SenseVoiceSmall（含情绪/咳嗽感知）。"""
         nonlocal active_reply_task
         _vad_th = float(os.getenv("VAD_THRESHOLD", "0.18"))
+        _vad_sil = float(os.getenv("VAD_MIN_SILENCE_SEC", "0.26"))
         _mic_gain = float(os.getenv("MIC_GAIN", "1.6"))
         _ns_lvl = int(os.getenv("AEC_NS_LEVEL", "0"))
-        session = local_asr.LocalVadAsrSession(threshold=_vad_th, min_silence_sec=0.30)
-        print(f"[LOCAL ASR] Active: opuslib + WebRTC AEC3(NS={_ns_lvl}, gain={_mic_gain:.2f}x) + Silero VAD ({_vad_th:.2f}/0.30s) + {local_asr.get_active_engine()}")
+        session = local_asr.LocalVadAsrSession(threshold=_vad_th, min_silence_sec=_vad_sil)
+        print(f"[LOCAL ASR] Active: opuslib + WebRTC AEC3(NS={_ns_lvl}, gain={_mic_gain:.2f}x) + Silero VAD ({_vad_th:.2f}/{_vad_sil:.2f}s) + {local_asr.get_active_engine()}")
         try:
             while True:
                 pkt = await audio_queue.get()

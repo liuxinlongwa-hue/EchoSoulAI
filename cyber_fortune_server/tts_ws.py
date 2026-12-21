@@ -109,8 +109,6 @@ class SeedTtsBidirectionSession:
                 "speed": self.speed,
                 "volume": self.volume,
                 "pitch": self.pitch,
-                "fidelity_boost": self.fidelity_boost,
-                "dialect_boost": self.dialect_boost,
                 "instructions": self.instructions,
             },
             "enable_inline_tag": True,
