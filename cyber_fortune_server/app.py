@@ -163,7 +163,7 @@ def is_recent_self_echo(asr_text: str, flag: Dict[str, Any], window_sec: float =
 
 
 def is_barge_in_keyword(text: str) -> bool:
-    kws = ("闭嘴", "停下", "停止", "暂停", "别说了", "不要说了", "安静", "等等", "等一下", "退下", "换个话题", "打住",
+    kws = ("闭嘴", "停下", "停一下", "停止", "暂停", "别说了", "不要说了", "别讲了", "不要讲", "不听了", "算了", "换一个", "安静", "等等", "等一下", "退下", "换个话题", "打住",
            "别放", "停歌", "别唱", "下一首", "换一首", "切歌", "关掉音乐", "关闭", "停")
     return any(k in text for k in kws)
 
@@ -3963,7 +3963,7 @@ async def stream_persona_reply_and_speak(
             producer_task.cancel()
         full_text = _strip_inline_tts_tags("".join(full_reply_parts).strip())
         _is_latest_reply = (int(speaking_flag.get("reply_gen") or 0) == _my_reply_gen)
-        if full_text and (not _was_cancelled) and _is_latest_reply:
+        if full_text and ((not _was_cancelled) or first_audio_ms > 0) and _is_latest_reply:
             # 写入短期房间多人对话上下文（5 分钟有效），让 AI 始终知道谁在场、谁说了什么
             _rt = speaking_flag.setdefault("room_turns", [])
             _ts_now = time.monotonic()
@@ -4634,6 +4634,11 @@ async def xiaozhi_ws(ws: WebSocket):
                             and speaker_name != "guest"
                         ):
                             speaker_id.adapt_speaker_ema(speaker_name, _sp_emb, alpha=0.05)
+                    if (len(clean_t) <= 1 and not _is_non_speech_evt and not is_barge_in_keyword(text)):
+                        # 永久拦截单字漏音/截断残片（如“小。”“都。”“你。”），仅放行真实单字回应
+                        if clean_t not in {"停", "好", "对", "行", "嗯", "是", "不", "去", "来"}:
+                            print(f"[TINY NOISE IGNORED] {text}")
+                            continue
                     if speaking_flag["active"] and len(clean_t) <= 1 and not is_barge_in_keyword(text):
                         print(f"[TINY NOISE IGNORED] {text}")
                         continue
