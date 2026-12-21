@@ -134,6 +134,7 @@ class SeedAsrStreamSession:
             "enable_emotion_detection": True,
             "enable_accelerate_text": True,
             "accelerate_score": 10,
+            "end_window_size": 300,
             "enable_nonstream": False,
         }
         ctx_obj: dict = {}
@@ -275,6 +276,7 @@ async def recognize_pcm16k(
         "enable_emotion_detection": True,  # 情绪检测：angry/happy/neutral/sad/surprise
         "enable_accelerate_text": True,    # 首字加速
         "accelerate_score": 10,
+        "end_window_size": 300,            # 判停静音窗口 300ms，与本地 Silero VAD 对齐
         "enable_nonstream": False,         # 关闭二遍精修，避免每句额外多等 500~800ms
     }
     ctx_obj: dict = {}
