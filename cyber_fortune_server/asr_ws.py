@@ -47,9 +47,9 @@ def _pack_full_client(payload_obj: dict) -> bytes:
 
 
 def _pack_audio(pcm_bytes: bytes, is_last: bool = False) -> bytes:
-    body = gzip.compress(pcm_bytes) if pcm_bytes else b""
+    """原始 PCM 几乎不可压缩，直接发裸帧省掉 2C2G gzip CPU 耗时与分包延迟。"""
     flags = _FLAG_LAST_AUDIO if is_last else _FLAG_NONE
-    return _build_header(_MSG_AUDIO_ONLY, flags, _SERIAL_NONE, _COMP_GZIP) + struct.pack(">I", len(body)) + body
+    return _build_header(_MSG_AUDIO_ONLY, flags, _SERIAL_NONE, _COMP_NONE) + struct.pack(">I", len(pcm_bytes)) + pcm_bytes
 
 
 def _parse_server_msg(raw: bytes) -> Tuple[str, str, bool]:
@@ -146,7 +146,7 @@ async def recognize_pcm16k(
         await ws.send(_pack_full_client(init_req))
 
         async def _send():
-            chunk_size = 6400  # 200ms @ 16kHz int16
+            chunk_size = 16000  # 500ms @ 16kHz int16，减少小包往返次数
             total = len(pcm16k_bytes)
             pos = 0
             while pos < total:
