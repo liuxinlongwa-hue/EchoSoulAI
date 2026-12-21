@@ -3818,6 +3818,9 @@ async def stream_persona_reply_and_speak(
         finally:
             await sent_queue.put(None)
 
+    _my_reply_gen = int(speaking_flag.get("reply_gen") or 0) + 1
+    speaking_flag["reply_gen"] = _my_reply_gen
+    _was_cancelled = False
     producer_task = asyncio.create_task(llm_producer())
     _tts_key = (db.get_setting("tts_api_key", "") or "").strip()
     _use_ws_tts = bool(tts_ws.is_available() and _tts_key)
@@ -3952,14 +3955,15 @@ async def stream_persona_reply_and_speak(
                 record_spoken_text(speaking_flag, seg, duration_sec=len(packets) * 0.06)
                 await send_opus_stream(ws, packets, speaking_flag, ref_pcm16k=ref_pcm)
     except (asyncio.CancelledError, RuntimeError):
-        pass
+        _was_cancelled = True
     except Exception as exc:
         print(f"[STREAM SPEAK WARN] {exc}")
     finally:
         if not producer_task.done():
             producer_task.cancel()
         full_text = _strip_inline_tts_tags("".join(full_reply_parts).strip())
-        if full_text:
+        _is_latest_reply = (int(speaking_flag.get("reply_gen") or 0) == _my_reply_gen)
+        if full_text and (not _was_cancelled) and _is_latest_reply:
             # 写入短期房间多人对话上下文（5 分钟有效），让 AI 始终知道谁在场、谁说了什么
             _rt = speaking_flag.setdefault("room_turns", [])
             _ts_now = time.monotonic()
@@ -4077,12 +4081,13 @@ async def stream_persona_reply_and_speak(
                                 print(f"[AI-ACTION] ENROLL_SPEAKER skipped '{new_name}': {reason_e}")
             except Exception as exc:
                 print(f"[AI-ACTION WARN] {m.group(0)} -> {exc}")
-        speaking_flag["active"] = False
-        speaking_flag["ended_at"] = time.monotonic()
-        try:
-            await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
-        except Exception:
-            pass
+        if _is_latest_reply:
+            speaking_flag["active"] = False
+            speaking_flag["ended_at"] = time.monotonic()
+            try:
+                await ws.send_text(json.dumps({"type": "tts", "state": "stop"}))
+            except Exception:
+                pass
 
 
 async def play_music_and_stream(ws: WebSocket, device_mac: str, query: str, speaking_flag: Dict[str, Any]) -> None:
