@@ -177,6 +177,8 @@ python3 app.py
 | `MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_USER` / `MYSQL_PASSWORD` | `127.0.0.1:3306` / `root` | MySQL 连接配置 |
 | `ADMIN_DEFAULT_PASSWORD` | 随机生成 | 首次初始化管理员 `admin` 密码 |
 | `ASR_THREADS` / `ASR_MAX_CONCURRENCY` | `2` / `2` | 2C2G 安全并发控制 |
+| `MIC_GAIN` / `VAD_THRESHOLD` | `1.35` / `0.28` | 实测防键盘/回声误触发推荐默认值 |
+| `VAD_MIN_SILENCE_SEC` / `AEC_NS_LEVEL` | `0.26` / `1` | 停口切段时长与 WebRTC 降噪等级 |
 | `SPEAKER_THREADS` | `1` | 声纹推理线程数 |
 | `ENFORCE_DEVICE_TOKEN` | `0` | 设为 `1` 后 `/ws` 强制校验设备 Token |
 | `ALLOW_PRIVATE_MCP_URLS` | `0` | 设为 `1` 允许测试内网 MCP URL（如本地 Home Assistant） |
