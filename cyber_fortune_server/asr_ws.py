@@ -94,6 +94,161 @@ def _parse_server_msg(raw: bytes) -> Tuple[str, str, bool]:
     return text, emotion, is_final
 
 
+class SeedAsrStreamSession:
+    """真·边说边发双向流式 Seed-ASR 2.0 会话（开口即建连并流式推送 PCM，闭嘴发结束帧 ~100~200ms 出字）。
+    内置边界保护：
+    - 预缓冲首帧不丢字（pre_roll）
+    - 连接未就绪时先本地队列缓存，就绪后自动追发
+    - 超时/断网自动优雅关闭并允许上层无感回退
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        city_name: str = "",
+        hotwords: list[str] | None = None,
+    ):
+        self.api_key = (api_key or "").strip()
+        self.city_name = (city_name or "").strip()
+        self.hotwords = list(hotwords or [])
+        self.t0 = time.monotonic()
+        self._ws = None
+        self._pending: list[bytes] = []
+        self._ready = False
+        self._closed = False
+        self._finishing = False
+        self._text = ""
+        self._emo = ""
+        self._done_evt = asyncio.Event()
+        self._lock = asyncio.Lock()
+        self._task: asyncio.Task | None = None
+        self._err: Exception | None = None
+
+    def _build_init_req(self) -> dict:
+        req_cfg: dict = {
+            "model_name": "bigmodel",
+            "enable_itn": True,
+            "enable_punc": True,
+            "enable_ddc": True,
+            "show_utterances": True,
+            "enable_emotion_detection": True,
+            "enable_accelerate_text": True,
+            "accelerate_score": 10,
+            "enable_nonstream": False,
+        }
+        ctx_obj: dict = {}
+        if self.city_name:
+            cn = self.city_name
+            if cn and not cn.endswith(("市", "区", "县")):
+                cn = cn + "市"
+            ctx_obj["loc_info"] = {"city_name": cn}
+        if self.hotwords:
+            clean_hw = [w.strip() for w in self.hotwords if w and w.strip()][:20]
+            if clean_hw:
+                ctx_obj["hotwords"] = [{"word": w} for w in clean_hw]
+        if ctx_obj:
+            req_cfg["corpus"] = {"context": json.dumps(ctx_obj, ensure_ascii=False)}
+        return {
+            "user": {"uid": "echosoul"},
+            "audio": {"format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1},
+            "request": req_cfg,
+        }
+
+    def start(self, pre_roll_pcm: bytes = b"") -> None:
+        if pre_roll_pcm:
+            self._pending.append(pre_roll_pcm)
+        self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        headers = {
+            "X-Api-Key": self.api_key,
+            "X-Api-Resource-Id": SAUC_RESOURCE_ID,
+            "X-Api-Request-Id": str(uuid.uuid4()),
+            "X-Api-Connect-Id": str(uuid.uuid4()),
+        }
+        try:
+            async with websockets.connect(
+                SAUC_URL,
+                additional_headers=headers,
+                open_timeout=4.0,
+                max_size=4 * 1024 * 1024,
+            ) as ws:
+                self._ws = ws
+                await ws.send(_pack_full_client(self._build_init_req()))
+                async with self._lock:
+                    self._ready = True
+                    # 追发建连期间积压的音频
+                    for chunk in self._pending:
+                        if chunk:
+                            await ws.send(_pack_audio(chunk, is_last=False))
+                    self._pending.clear()
+                    if self._finishing:
+                        await ws.send(_pack_audio(b"", is_last=True))
+
+                async for msg in ws:
+                    if self._closed:
+                        break
+                    if isinstance(msg, bytes):
+                        txt, emo, is_final = _parse_server_msg(msg)
+                        if txt:
+                            self._text = txt
+                        if emo:
+                            self._emo = emo
+                        if is_final:
+                            break
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            self._err = exc
+        finally:
+            self._closed = True
+            self._ready = False
+            self._ws = None
+            self._done_evt.set()
+
+    async def push_pcm(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes or self._closed or self._finishing:
+            return
+        async with self._lock:
+            if self._ready and self._ws is not None:
+                try:
+                    await self._ws.send(_pack_audio(pcm_bytes, is_last=False))
+                except Exception:
+                    self._closed = True
+            elif len(self._pending) < 120:
+                self._pending.append(pcm_bytes)
+
+    async def finish(self, timeout_sec: float = 3.5) -> Tuple[str, str, float]:
+        """用户说完时调用：发出结束帧并等待已流式计算好的最终文字。"""
+        t_fin = time.monotonic()
+        async with self._lock:
+            self._finishing = True
+            if self._ready and self._ws is not None:
+                try:
+                    await self._ws.send(_pack_audio(b"", is_last=True))
+                except Exception:
+                    pass
+        try:
+            await asyncio.wait_for(self._done_evt.wait(), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            await self.cancel()
+        if self._err is not None and not self._text:
+            raise self._err
+        return self._text.strip(), self._emo, (time.monotonic() - t_fin) * 1000.0
+
+    async def cancel(self) -> None:
+        self._closed = True
+        ws = self._ws
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._done_evt.set()
+
+
 async def recognize_pcm16k(
     api_key: str,
     pcm16k_bytes: bytes,

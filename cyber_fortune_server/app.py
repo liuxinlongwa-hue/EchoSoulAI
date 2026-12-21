@@ -4341,6 +4341,23 @@ async def xiaozhi_ws(ws: WebSocket):
         _ns_lvl = int(os.getenv("AEC_NS_LEVEL", "1"))
         session = local_asr.LocalVadAsrSession(threshold=_vad_th, min_silence_sec=_vad_sil)
         print(f"[LOCAL ASR] Active: opuslib + WebRTC AEC3(NS={_ns_lvl}, gain={_mic_gain:.2f}x) + Silero VAD ({_vad_th:.2f}/{_vad_sil:.2f}s) + {local_asr.get_active_engine()}")
+        # 边说边发流式 ASR 状态：300ms 环形预缓冲（防止首字被切）+ 每句话独立流式 WS
+        _pre_roll = bytearray()
+        _PRE_ROLL_MAX = 9600  # 300ms @ 16kHz int16
+        _live_asr: Optional[asr_ws.SeedAsrStreamSession] = None
+
+        def _collect_asr_ctx():
+            _city = (db.get_setting("amap_default_city", "") or "").strip()
+            _hws = []
+            try:
+                _ww = (db.get_setting("wake_words_zh", "") or "").strip()
+                if _ww:
+                    _hws.extend([x.strip() for x in re.split(r"[,，、\s]+", _ww) if x.strip()])
+                _hws.extend([n for n in speaker_id.list_speakers() if n and not n.startswith("temp_")])
+            except Exception:
+                pass
+            return _city, _hws
+
         try:
             while True:
                 pkt = await audio_queue.get()
@@ -4355,6 +4372,9 @@ async def xiaozhi_ws(ws: WebSocket):
                     if aec is not None and aec.enabled:
                         pcm = aec.process_near_pcm16k(pcm)
                 elif speaking_flag["active"] or time.monotonic() <= speaking_flag.get("playback_until", 0.0) + 0.4:
+                    if _live_asr is not None:
+                        await _live_asr.cancel()
+                        _live_asr = None
                     continue
                 # AEC3 之后再做温和软件增益：不破坏回声消除建模，只放大已净化的近端人声给 VAD/ASR
                 if _mic_gain > 1.01:
@@ -4365,38 +4385,29 @@ async def xiaozhi_ws(ws: WebSocket):
                 _asr_eng = (db.get_setting("asr_engine", "sensevoice") or "sensevoice").strip().lower()
                 _volc_key = (db.get_setting("tts_api_key", "") or "").strip() if _asr_eng == "volcengine" else ""
                 _use_volc = (_asr_eng == "volcengine" and bool(_volc_key))
+                if not _use_volc and _live_asr is not None:
+                    await _live_asr.cancel()
+                    _live_asr = None
+
+                # 若正在进行火山真流式，把当前帧实时推送到云端（边说边识别！）
+                if _live_asr is not None:
+                    await _live_asr.push_pcm(pcm)
+
                 results = await asyncio.to_thread(session.feed_pcm16k, pcm, _use_volc)
-                if _use_volc and results:
-                    _city = (db.get_setting("amap_default_city", "") or "").strip()
-                    _hws = []
-                    try:
-                        _ww = (db.get_setting("wake_words_zh", "") or "").strip()
-                        if _ww:
-                            _hws.extend([x.strip() for x in re.split(r"[,，、\s]+", _ww) if x.strip()])
-                        _hws.extend([n for n in speaker_id.list_speakers() if n and not n.startswith("temp_")])
-                    except Exception:
-                        pass
-                    for _it in results:
-                        _ss = _it.get("samples")
-                        if _ss is not None and _ss.size >= 3200:
-                            try:
-                                _pcm16 = _np.clip(_ss * 32767.0, -32768.0, 32767.0).astype(_np.int16).tobytes()
-                                _vtxt, _vemo, _vms = await asr_ws.recognize_pcm16k(_volc_key, _pcm16, city_name=_city, hotwords=_hws)
-                                if _vtxt:
-                                    _it["text"] = _vtxt
-                                    _it["ms"] = _vms
-                                    if _vemo:
-                                        _it["emotion"] = _vemo
-                            except Exception as _ve:
-                                print(f"[ASR-WS FALLBACK] {_ve}")
-                # 实时语音状态反馈：刚检测到你开口说话时，立刻把屏幕切到「正在听...」
+
+                # 实时语音状态反馈：刚检测到你开口说话时，立刻切「正在听...」并启动火山真流式会话
                 try:
                     _vad_now = bool(session.vad and session.vad.is_speech_detected())
                 except Exception:
                     _vad_now = False
+
                 if _vad_now and not speaking_flag.get("vad_speaking") and not speaking_flag["active"]:
                     speaking_flag["vad_speaking"] = True
                     speaking_flag["vad_speaking_since"] = time.monotonic()
+                    if _use_volc and _live_asr is None:
+                        _c, _h = _collect_asr_ctx()
+                        _live_asr = asr_ws.SeedAsrStreamSession(api_key=_volc_key, city_name=_c, hotwords=_h)
+                        _live_asr.start(pre_roll_pcm=bytes(_pre_roll) + pcm)
                     try:
                         await ws.send_text(json.dumps({"type": "llm", "emotion": "happy", "text": "正在听..."}))
                     except Exception:
@@ -4409,17 +4420,65 @@ async def xiaozhi_ws(ws: WebSocket):
                     and (time.monotonic() - float(speaking_flag.get("vad_speaking_since") or 0.0) > 8.0)
                 ):
                     speaking_flag["vad_speaking"] = False
+                    if _live_asr is not None:
+                        await _live_asr.cancel()
+                        _live_asr = None
                     try:
                         await ws.send_text(json.dumps({"type": "llm", "emotion": "neutral", "text": "聆听中..."}))
                     except Exception:
                         pass
                 elif not _vad_now and speaking_flag.get("vad_speaking"):
                     speaking_flag["vad_speaking"] = False
+                    if not results and _live_asr is not None:
+                        # 极短杂音/键盘敲击未构成有效句子，立刻回收流式 WS，绝不泄漏连接
+                        await _live_asr.cancel()
+                        _live_asr = None
                     if not results and not speaking_flag["active"]:
                         try:
                             await ws.send_text(json.dumps({"type": "llm", "emotion": "neutral", "text": "聆听中..."}))
                         except Exception:
                             pass
+
+                # 维护 300ms 环形预缓冲（未说话时保存最近 300ms PCM）
+                if not _vad_now and not results:
+                    _pre_roll.extend(pcm)
+                    if len(_pre_roll) > _PRE_ROLL_MAX:
+                        del _pre_roll[: len(_pre_roll) - _PRE_ROLL_MAX]
+
+                if _use_volc and results:
+                    _city, _hws = _collect_asr_ctx()
+                    for _idx, _it in enumerate(results):
+                        _ss = _it.get("samples")
+                        if _ss is not None and _ss.size >= 3200:
+                            _used_stream = False
+                            if _idx == 0 and _live_asr is not None:
+                                _cur_stream = _live_asr
+                                _live_asr = None
+                                try:
+                                    _vtxt, _vemo, _vms = await _cur_stream.finish(timeout_sec=3.0)
+                                    if _vtxt:
+                                        _it["text"] = _vtxt
+                                        _it["ms"] = _vms
+                                        if _vemo:
+                                            _it["emotion"] = _vemo
+                                        _used_stream = True
+                                except Exception as _se:
+                                    print(f"[ASR-STREAM FALLBACK] {_se}")
+                            if not _used_stream:
+                                try:
+                                    _pcm16 = _np.clip(_ss * 32767.0, -32768.0, 32767.0).astype(_np.int16).tobytes()
+                                    _vtxt, _vemo, _vms = await asr_ws.recognize_pcm16k(_volc_key, _pcm16, city_name=_city, hotwords=_hws)
+                                    if _vtxt:
+                                        _it["text"] = _vtxt
+                                        _it["ms"] = _vms
+                                        if _vemo:
+                                            _it["emotion"] = _vemo
+                                except Exception as _ve:
+                                    print(f"[ASR-WS FALLBACK] {_ve}")
+                    if _live_asr is not None:
+                        await _live_asr.cancel()
+                        _live_asr = None
+                    _pre_roll.clear()
                 for item in results:
                     text = (item.get("text") or "").strip()
                     asr_ms = float(item.get("ms") or 0)
@@ -4588,6 +4647,12 @@ async def xiaozhi_ws(ws: WebSocket):
             pass
         except Exception as exc:
             print(f"[LOCAL ASR ERROR] {exc}")
+        finally:
+            if _live_asr is not None:
+                try:
+                    await _live_asr.cancel()
+                except Exception:
+                    pass
 
     async def run_realtime_asr_loop():
         if local_asr.is_available():
