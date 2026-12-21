@@ -4450,6 +4450,14 @@ async def xiaozhi_ws(ws: WebSocket):
                     if len(_pre_roll) > _PRE_ROLL_MAX:
                         del _pre_roll[: len(_pre_roll) - _PRE_ROLL_MAX]
 
+                if results and not speaking_flag["active"]:
+                    # 一旦 VAD 判定你已说完（不管下面云端 finish / 声纹要多久），立刻把屏幕从「在听...」切到「思考中...」，彻底消除卡在「在听」的体感！
+                    speaking_flag["vad_speaking"] = False
+                    try:
+                        await ws.send_text(json.dumps({"type": "llm", "emotion": "thinking", "text": "思考中..."}))
+                    except Exception:
+                        pass
+
                 if _use_volc and results:
                     _city, _hws = _collect_asr_ctx()
                     for _idx, _it in enumerate(results):
